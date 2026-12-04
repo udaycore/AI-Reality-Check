@@ -39,7 +39,7 @@ The planned modules are:
 
 ## Installation
 
-From the project root, create and activate a Python 3.12 virtual environment, then install the declared dependencies:
+The project targets Python 3.12. From the project root, create and activate a virtual environment in Windows PowerShell, then install the declared dependencies:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -48,17 +48,21 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-If the Python launcher is unavailable, use the Python 3.12 executable directly to create the virtual environment. Make sure VS Code selects the interpreter at `.venv` for this workspace.
+Make sure VS Code selects the interpreter at `.venv` for this workspace. If the existing `.venv` is already set up, activate it directly:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
 
 ## Usage
 
-The application entry point and analysis modules are planned but are not implemented yet. After implementation, the intended launch command is:
+The Streamlit dashboard entry point is `app.py`. Activate the virtual environment, then start it from the project root:
 
 ```powershell
 streamlit run app.py
 ```
 
-At this foundation stage, there is no working claim-checking interface or analysis pipeline to run. Dataset and model setup will be documented separately when those components are implemented.
+The dashboard accepts claim text and clearly reports that the verification engine is not implemented yet. It does not currently retrieve evidence, produce verdicts, or provide citations. Claim extraction and the analysis pipeline remain future work. Dataset and model setup will be documented separately when those components are implemented.
 
 ## Development
 
