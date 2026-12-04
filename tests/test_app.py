@@ -1,7 +1,9 @@
 """Streamlit AppTest coverage for the dashboard's user-visible behavior."""
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
+from src.report_generator import is_safe_source_url
 from src.ui_logic import MAX_CLAIM_LENGTH
 
 APP_PATH = __file__.replace("test_app.py", "..\\app.py")
@@ -55,14 +57,14 @@ def test_whitespace_only_claim_submission_shows_validation_error() -> None:
     assert any("Enter a claim" in element.value for element in app.error)
 
 
-def test_valid_claim_submission_explains_engine_is_unavailable() -> None:
+def test_valid_claim_submission_without_corpus_explains_no_analysis_was_run(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("AI_RC_EVIDENCE_FILE", str(tmp_path / "not-configured.jsonl"))
     app = run_app("AI systems can make mistakes.", submit=True)
     messages = [element.value for element in app.info]
 
     assert not app.exception
-    assert any("not implemented yet" in message for message in messages)
-    assert any("no evidence was retrieved" in message for message in messages)
-    assert any("no verdict was produced" in message for message in messages)
+    assert any("no analysis was performed" in message for message in messages)
+    assert any("No verdict was produced" in message for message in messages)
 
 
 def test_overly_long_claim_submission_shows_friendly_error() -> None:
@@ -78,7 +80,54 @@ def test_dashboard_does_not_display_fabricated_verdict_or_evidence() -> None:
 
     assert not app.exception
     assert "no verdict was produced" in text
-    assert "no evidence was retrieved" in text
+    assert "none retrieved" in text
+    assert "none available" in text
     assert "verified true" not in text
     assert "verified false" not in text
     assert "confidence score" not in text
+
+
+def test_render_results_displays_actual_claim_evidence_and_source() -> None:
+    script = """
+from app import render_results
+from src.data_loader import Evidence
+from src.evidence_retrieval import EvidenceHit
+from src.nli_classifier import NLIResult
+from src.verdict_engine import ClassifiedEvidence, SubclaimResult, Verdict, VerificationResult
+item = ClassifiedEvidence(
+    EvidenceHit(Evidence('doc-1', 'Retrieved passage text.', 'Verified publisher', 'https://source.example/page'), 0.9),
+    NLIResult('entailment', 0.9, 0.05, 0.05),
+    'Specific subclaim.',
+)
+subclaim = SubclaimResult(
+    'Specific subclaim.', Verdict.SUPPORTED, 'Evidence entails this statement.', (item,)
+)
+render_results(VerificationResult(
+    'Specific subclaim.', Verdict.SUPPORTED, (item,), 'Evidence supports the claim.', (subclaim,)
+))
+"""
+    app = AppTest.from_string(script, default_timeout=10).run()
+    text = rendered_text(app)
+
+    assert not app.exception
+    assert "Supported by retrieved evidence" in text
+    assert "Specific subclaim." in text
+    assert "Retrieved passage text." in text
+    assert "Verified publisher" in text
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://publisher.example/article", True),
+        ("http://publisher.example/article", True),
+        ("javascript:alert(1)", False),
+        ("data:text/html,<h1>unsafe</h1>", False),
+        ("file:///etc/passwd", False),
+        ("//publisher.example/article", False),
+        ("https:///missing-host", False),
+        (None, False),
+    ],
+)
+def test_source_url_scheme_filter(url, expected) -> None:
+    assert is_safe_source_url(url) is expected

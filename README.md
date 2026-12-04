@@ -1,8 +1,8 @@
 # AI Reality Check
 
-AI Reality Check is a planned evidence-based application for examining claims about artificial intelligence. Its goal is to retrieve relevant evidence and classify how that evidence relates to a claim before producing a transparent, evidence-backed assessment.
+AI Reality Check is an evidence-based application for examining claims about artificial intelligence. It retrieves passages from a user-supplied local evidence collection, classifies their relationship to the claim, and displays a cautious result with source attribution.
 
-The project is at its foundation stage. The directories and documentation describe the planned architecture; claim verification functionality has not yet been implemented. No model or dataset is bundled or downloaded by this setup.
+The application code includes the verification pipeline, but it requires a sourced evidence file and open-source model weights before it can analyze claims. This project does not bundle a dataset or model weights.
 
 ## Principles
 
@@ -56,13 +56,29 @@ Make sure VS Code selects the interpreter at `.venv` for this workspace. If the 
 
 ## Usage
 
-The Streamlit dashboard entry point is `app.py`. Activate the virtual environment, then start it from the project root:
+The Streamlit dashboard entry point is `app.py`. Activate the virtual environment, configure a local evidence file, then start it from the project root:
 
 ```powershell
 streamlit run app.py
 ```
 
-The dashboard accepts claim text and clearly reports that the verification engine is not implemented yet. It does not currently retrieve evidence, produce verdicts, or provide citations. Claim extraction and the analysis pipeline remain future work. Dataset and model setup will be documented separately when those components are implemented.
+By default, the app looks for `data/processed/evidence.jsonl`. You can set `AI_RC_EVIDENCE_FILE` to use another CSV or JSONL file. Each record must contain non-empty `text` and `source` fields. An optional `url` field and any additional fields are preserved as source metadata. For example, the JSONL record shape is:
+
+```json
+{"id": "source-record-id", "text": "Evidence passage text", "source": "Publisher or dataset name", "url": "https://publisher.example/document"}
+```
+
+Only use evidence you are authorized to use and retain its original source details. If no corpus is configured, the app explains that no analysis was performed. The first analysis may download the configured Hugging Face models into the local cache; internet access is required unless those model weights are already cached. You can override the model identifiers with `AI_RC_EMBEDDING_MODEL` and `AI_RC_NLI_MODEL`. No paid API is used.
+
+The default open model identifiers are `sentence-transformers/all-MiniLM-L6-v2` for embeddings and `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli` for NLI. See the [embedding model card](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) and [NLI model card](https://huggingface.co/MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli) for their stated model details and licenses.
+
+Returned outcomes are “Supported by retrieved evidence,” “Contradicted by retrieved evidence,” or “Insufficient evidence.” Mixed, neutral, missing, or inconclusive evidence does not produce a directional verdict. NLI scores are model outputs, not calibrated real-world confidence estimates.
+
+## Verification safeguards
+
+The initial configurable cutoffs are cosine similarity `0.35`, NLI top probability `0.60`, and NLI top-two probability margin `0.15`. These are conservative engineering starting values only; they have not been calibrated or scientifically validated. Set `AI_RC_MIN_SIMILARITY`, `AI_RC_NLI_MIN_PROBABILITY`, and `AI_RC_NLI_MIN_MARGIN` to adjust them. `AI_RC_TOP_K` sets the maximum retrieved records per extracted claim. The app requires each candidate to pass the retrieval cutoff, and it downgrades a low-certainty or small-margin NLI prediction to neutral; neutral/conflicting results yield insufficient evidence.
+
+The configured DeBERTa-v3 tokenizer uses the DeBERTa-v2 tokenizer implementation in the installed Transformers stack, which requires SentencePiece. The `sentencepiece` package is therefore listed explicitly in `requirements.txt`.
 
 ## Development
 

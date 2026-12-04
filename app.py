@@ -1,8 +1,34 @@
 """Streamlit dashboard for the AI Reality Check project."""
 
+import logging
+from dataclasses import replace
+from pathlib import Path
+
 import streamlit as st
 
+from src.data_loader import EvidenceDataError
+from src.config import VerificationSettings
+from src.embeddings import ModelLoadError
+from src.evidence_retrieval import EvidenceRetrievalError
+from src.nli_classifier import NLIError
+from src.report_generator import EvidenceReportItem, create_report, is_safe_source_url
 from src.ui_logic import MAX_CLAIM_LENGTH, submission_message, validate_claim
+from src.verdict_engine import VerificationResult
+from src.verification_engine import ClaimVerificationEngine
+
+LOGGER = logging.getLogger(__name__)
+@st.cache_resource(show_spinner=False)
+def get_verification_engine(settings: VerificationSettings):
+    """Cache one local corpus index and lazily loaded model adapters per configuration."""
+    return ClaimVerificationEngine.from_file(
+        settings.evidence_file,
+        embedding_model=settings.embedding_model,
+        nli_model=settings.nli_model,
+        top_k=settings.top_k,
+        min_similarity=settings.min_similarity,
+        nli_min_probability=settings.nli_min_probability,
+        nli_min_margin=settings.nli_min_margin,
+    )
 
 
 def configure_page() -> None:
@@ -47,8 +73,8 @@ def render_header() -> None:
     st.divider()
 
 
-def render_claim_input() -> None:
-    """Render claim entry and report receipt without implying verification."""
+def render_claim_input() -> VerificationResult | None:
+    """Render claim input and run the configured evidence pipeline when available."""
     st.subheader("Submit a claim")
     st.caption("Enter a specific, checkable statement about artificial intelligence.")
     with st.form("claim_form", clear_on_submit=False):
@@ -67,19 +93,58 @@ def render_claim_input() -> None:
             st.error(error)
         else:
             try:
-                st.info(submission_message(claim))
-            except (TypeError, ValueError) as exc:
-                st.error(f"The claim could not be accepted: {exc}")
+                submission_message(claim)
+                settings = VerificationSettings.from_environment()
+                evidence_path = Path(settings.evidence_file)
+                if not evidence_path.is_file():
+                    st.info(
+                        "Your claim was accepted, but no analysis was performed because an evidence "
+                        f"file is not configured or present at `{evidence_path}`. Add a local CSV or "
+                        "JSONL file with `text` and `source` fields, then try again. No verdict was produced."
+                    )
+                    return None
+                with st.spinner("Retrieving and assessing sourced evidence…"):
+                    settings = replace(settings, evidence_file=str(evidence_path.resolve()))
+                    engine = get_verification_engine(settings)
+                    return engine.verify(claim)
+            except (EvidenceDataError, ModelLoadError, EvidenceRetrievalError, NLIError, ValueError) as exc:
+                LOGGER.exception("Claim verification failed; no verdict was produced.")
+                st.error(f"Analysis could not be completed; no verdict was produced. {exc}")
+            except Exception as exc:
+                LOGGER.exception("Unexpected verification failure; no verdict was produced.")
+                st.error(
+                    "An unexpected error prevented analysis; no verdict was produced. "
+                    f"Details: {exc}"
+                )
+    return None
 
 
-def render_results() -> None:
-    """Show honest placeholders for results and citations until the engine exists."""
+def render_results(result: VerificationResult | None = None) -> None:
+    """Render a sourced result, or honest placeholders when no analysis ran."""
     st.divider()
     st.subheader("Verification results")
-    st.caption("Results will appear here after the evidence verification pipeline is implemented.")
+    st.caption("Every displayed result is tied to evidence retrieved from the configured local corpus.")
+    if result is not None:
+        report = create_report(result)
+        st.subheader(report.verdict)
+        st.write(report.explanation)
+        st.caption(f"Claim: {report.claim}")
+        st.markdown("#### Retrieved evidence by claim")
+        if report.subclaims:
+            for subclaim in report.subclaims:
+                with st.expander(f"{subclaim.claim} — {subclaim.verdict}", expanded=True):
+                    st.caption(subclaim.explanation)
+                    for record in subclaim.evidence:
+                        _render_evidence_record(record)
+        else:
+            for record in report.evidence:
+                _render_evidence_record(record)
+        return
+
+    st.caption("No analysis result is available until a configured corpus and models can be run.")
     result_cols = st.columns(3, gap="medium")
     cards = (
-        ("Verdict", "Not available yet", "The verification engine has not been implemented."),
+        ("Verdict", "Not available yet", "No analysis has been run for this session."),
         ("Evidence", "None retrieved", "This dashboard does not generate or assume supporting material."),
         ("Sources", "None available", "Sources will appear only when retrieved and traceable."),
     )
@@ -90,10 +155,19 @@ def render_results() -> None:
                 st.metric(label, value, help=help_text, label_visibility="collapsed")
     st.markdown("#### Evidence and citations")
     with st.container(border=True):
-        st.info(
-            "No evidence cards or source citations are displayed because no retrieval has taken place. "
-            "When implemented, each evidence item will retain its source and relationship to the claim."
-        )
+        st.info("No evidence or source citations are displayed because no retrieval has taken place.")
+
+
+def _render_evidence_record(record: EvidenceReportItem) -> None:
+    """Render one passage with its original source and safe source link."""
+    with st.container(border=True):
+        st.markdown(f"**NLI relation:** {record.relation.title()}")
+        st.write(record.text)
+        st.caption(f"Source: {record.source}")
+        if is_safe_source_url(record.url):
+            st.link_button("Open source", record.url)
+        for key, value in record.metadata.items():
+            st.caption(f"{key}: {value}")
 
 
 def render_methodology() -> None:
@@ -104,6 +178,10 @@ def render_methodology() -> None:
         "The planned workflow preprocesses a user claim, extracts checkable statements, creates "
         "embeddings, retrieves candidate evidence, classifies evidence as entailment, contradiction, "
         "or neutral, then aggregates findings and generates a sourced report."
+    )
+    st.caption(
+        "Initial safeguards (configurable, not scientifically validated): cosine similarity ≥ 0.35, "
+        "NLI top probability ≥ 0.60, and top-two prediction margin ≥ 0.15."
     )
     left, right = st.columns(2, gap="medium")
     with left:
@@ -117,8 +195,9 @@ def render_methodology() -> None:
         with st.container(border=True):
             st.markdown("**Current limitation**")
             st.write(
-                "This milestone provides the interface only. Claim extraction, model inference, "
-                "evidence retrieval, verdicts, and citations are not implemented."
+                "The pipeline requires a local, properly sourced evidence corpus and access to the "
+                "configured open-source models. NLI classifications can be wrong and are not a "
+                "substitute for reviewing the cited source material."
             )
 
 
@@ -126,8 +205,8 @@ def main() -> None:
     """Build and run the dashboard."""
     configure_page()
     render_header()
-    render_claim_input()
-    render_results()
+    result = render_claim_input()
+    render_results(result)
     render_methodology()
 
 
