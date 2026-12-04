@@ -1,20 +1,44 @@
-# Python
+# Python bytecode and interpreter caches
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local configuration
 .venv/
 venv/
-
-# Environment variables
+ENV/
+env/
 .env
+.env.*
+!.env.example
 
-# Data and models
+# Python packaging and build output
+build/
+dist/
+*.egg-info/
+*.egg
+pip-wheel-metadata/
+
+# Local datasets, indexes, and model files
 data/raw/
 data/processed/
 models/cache/
 *.faiss
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+*.gguf
 
 # Jupyter
 .ipynb_checkpoints/
 
-# Streamlit
+# Streamlit secrets
 .streamlit/secrets.toml

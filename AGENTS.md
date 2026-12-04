@@ -4,7 +4,7 @@
 Build an evidence-based AI claim verification application.
 
 ## Main Technologies
-- Python 3.11
+- Python 3.12
 - Streamlit
 - Pandas
 - Sentence Transformers
@@ -37,14 +37,14 @@ Build an evidence-based AI claim verification application.
 - Never claim a feature works unless it has been executed and verified.
 
 ## Project Architecture
-- app.py: Streamlit interface
-- src/data_loader.py: Dataset loading
-- src/preprocessing.py: Text preprocessing
-- src/claim_extractor.py: Claim processing
-- src/embeddings.py: Sentence embeddings
-- src/evidence_retrieval.py: FAISS search
-- src/nli_classifier.py: NLI classification
-- src/verdict_engine.py: Evidence aggregation
-- src/report_generator.py: Analysis report
-- evaluation/: Evaluation metrics
-- tests/: Automated tests
+- `app.py`: Streamlit interface
+- `src/data_loader.py`: Dataset loading
+- `src/preprocessing.py`: Text preprocessing
+- `src/claim_extractor.py`: Claim processing
+- `src/embeddings.py`: Sentence embeddings
+- `src/evidence_retrieval.py`: FAISS search
+- `src/nli_classifier.py`: NLI classification
+- `src/verdict_engine.py`: Evidence aggregation
+- `src/report_generator.py`: Analysis report
+- `evaluation/`: Evaluation metrics
+- `tests/`: Automated tests
