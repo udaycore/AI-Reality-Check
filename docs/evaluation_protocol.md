@@ -1,0 +1,48 @@
+# Milestone 3 evaluation protocol
+
+This protocol governs future evaluation runs. At Phase 1, schemas and guidance are being defined only. The repository currently has no labeled evaluation dataset; no model-performance metrics are available.
+
+## Evaluation arms and separation
+
+### AVeriTeC benchmark
+
+Use the official AVeriTeC dataset as a broader fact-verification benchmark and report it separately from the AI-specific set. Preserve original claim, evidence, justification, metadata, split identity, provenance, and verbatim verdict label. The source label “Conflicting Evidence/Cherry-picking” maps to the project’s “Conflicting Evidence” label only in an explicit derived field; the source value must remain intact. Record the applicable CC BY-NC 4.0 license and dataset citation. Dataset sources describe 4,568 fact-check claims and four labels; the official paper and benchmark page are linked below. No dataset files have been downloaded or redistributed in this phase.
+
+### AI-specific evaluation set
+
+Create a separately versioned English-language set covering generative AI, large language models, AI capabilities, AI benchmarks/performance, AI safety/limitations, and AI research findings. Target 100 pilot claims, expanding toward 300–500 only after pilot validation. Require two independent annotations and adjudicate disagreements as detailed in [`annotation_guide.md`](annotation_guide.md). Use traceable primary sources and preserve original URLs, publication dates, source IDs, and license metadata.
+
+### Storage and license gate
+
+Before any download or copy, document where each dataset will be stored, who may access it, whether derived evidence passages may be redistributed, and how license/copyright restrictions will be honored. Keep the benchmark and AI-specific records separately identified. This phase does not select a storage location, fetch data, or commit dataset records. The AVeriTeC paper states the dataset and baseline are released under CC BY-NC 4.0 and also discusses copyright responsibility for dataset contents; verify the applicable official license and current terms again before acquisition.
+
+## Label model
+
+Project-level gold labels are `Supported`, `Refuted`, `Not Enough Evidence`, and `Conflicting Evidence`. NLI pair labels remain `entailment`, `contradiction`, and `neutral`. Retrieval relevance is an independent annotation, not derived from NLI label. Per-subclaim verdicts and evidence IDs must be preserved so a passage assigned to one sub-claim cannot silently count as evidence for another.
+
+AVeriTeC’s source labels are retained verbatim and mapped through `evaluation.schema.AVERI_TEC_LABEL_MAP`. Do not rewrite source labels in place or merge the AVeriTeC metrics into AI-specific results.
+
+## Splits and leakage controls
+
+Retain official benchmark split assignments where supplied; do not infer or silently reshuffle them. For AI-specific examples, generate reproducible train/validation/test splits grouped by claim clusters, documents, and sources so none overlap across splits. Deduplicate normalized and near-duplicate claims/evidence across splits. Use validation data only to select retrieval/NLI cutoffs; freeze settings before test scoring. Test labels remain isolated until the evaluation run is frozen.
+
+## Metric protocol
+
+- **Retrieval:** Precision@5, Recall@5, and MRR@10. Define the relevance judgment and eligible-query denominator in each report. Queries with no relevant gold passage are reported separately; do not assign undefined Recall/MRR values a fabricated score.
+- **NLI:** accuracy, per-class precision and recall, macro F1, and a confusion matrix for entailment, contradiction, and neutral. Keep gold-pair results separate from results on the system’s retrieved passages.
+- **Final verdict:** accuracy, macro F1, per-class F1, and confusion matrix for the four project verdicts.
+- **Insufficient-evidence detection:** report class precision/recall/F1, false directional verdict rate on gold insufficient cases, and coverage/selective error. Separate absent-relevant-evidence cases from neutral/conflicting cases.
+- **Sub-claim attribution:** measure accuracy of evidence-to-subclaim assignment and report the denominator and wrong-subclaim errors. Phase 3 should also implement tuple-level precision/recall/F1 so partial attribution errors are visible.
+
+Report class support and missing labels. For undefined metric cases, show “not defined” with a reason rather than substituting a score. The currently configured similarity/NLI cutoffs are unvalidated; tune them only on validation data.
+
+## Reproducibility and reporting
+
+Each run should record the git commit, Python/dependency versions, model IDs and revisions, dataset ID/version/license/citation/hash, split manifest, all random seeds, metric configuration, threshold values, timestamp, and hardware/runtime details. Seed Python, NumPy, PyTorch CPU/GPU, and split generation. Note that seeds do not guarantee bitwise determinism across all hardware and library versions.
+
+Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries when later phases implement the runner.
+
+## Official AVeriTeC references
+
+- Schlichtkrull, Guo, and Vlachos, [AVeriTeC: A Dataset for Real-world Claim Verification with Evidence from the Web](https://papers.neurips.cc/paper_files/paper/2023/hash/cd86a30526cd1aff61d6f89f107634e4-Abstract-Datasets_and_Benchmarks.html), NeurIPS 2023 Datasets and Benchmarks.
+- [Official FEVER AVeriTeC dataset page](https://fever.ai/dataset/averitec.html) for the dataset description, label spellings, metadata fields, download links, and citation.
