@@ -1,0 +1,350 @@
+"""Synthetic-only integration tests for the local evaluation runner."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from evaluation.predictions import PredictionBundleError
+from evaluation.runner import (
+    EvaluationRunError,
+    MetricConfig,
+    run_evaluation,
+    write_evaluation_result,
+)
+from evaluation.schema import DatasetFamily, DatasetManifest
+
+
+def _source(source_id: str) -> dict:
+    return {
+        "source_id": source_id,
+        "source_name": "Synthetic test fixture source",
+        "url": "https://example.org/synthetic-source",
+        "license": "test fixture only",
+        "document_id": f"doc-{source_id}",
+        "publication_date": "2025-01-01",
+        "metadata": {"fixture": "synthetic"},
+    }
+
+
+def _example(example_id: str, verdict: str, evidence_id: str, label: str) -> dict:
+    return {
+        "example_id": example_id,
+        "family": "averitec",
+        "split": "test",
+        "claim": f"Synthetic claim {example_id}.",
+        "domain": None,
+        "verdict": verdict,
+        "original_label": verdict,
+        "sources": [_source(f"source-{example_id}")],
+        "evidence": [
+            {
+                "evidence_id": evidence_id,
+                "text": f"Synthetic gold evidence for {example_id}.",
+                "source_id": f"source-{example_id}",
+                "relevant_to_claim": True,
+                "nli_label": label,
+            }
+        ],
+        "subclaims": [],
+        "annotations": [],
+    }
+
+
+def _dataset_payload() -> list[dict]:
+    return [
+        _example("claim-supported", "Supported", "gold-supported", "entailment"),
+        _example(
+            "claim-insufficient",
+            "Not Enough Evidence",
+            "gold-insufficient",
+            "contradiction",
+        ),
+    ]
+
+
+def _prediction(example_id: str, verdict: str, retrieved: list[str], *, nli=(), gold_nli=()) -> dict:
+    return {
+        "example_id": example_id,
+        "verdict": verdict,
+        "retrieved_evidence_ids": retrieved,
+        "gold_pair_nli_predictions": list(gold_nli),
+        "retrieved_nli_predictions": list(nli),
+        "subclaim_attributions": [],
+    }
+
+
+def _bundle_payload(*, split="test", predictions=None, family="averitec", version="pilot-1") -> dict:
+    return {
+        "format_version": 1,
+        "dataset": {
+            "dataset_id": "synthetic-av-test",
+            "version": version,
+            "family": family,
+            "split": split,
+        },
+        "origin_declaration": "synthetic_test",
+        "producer": {
+            "name": "synthetic test producer",
+            "model_id": None,
+            "model_revision": None,
+            "seed": 17,
+            "configuration": {"fixture": True},
+        },
+        "predictions": predictions
+        if predictions is not None
+        else [
+            _prediction(
+                "claim-supported",
+                "Supported",
+                ["gold-supported", "retrieved-unannotated"],
+                nli=[
+                    {"evidence_id": "gold-supported", "label": "entailment"},
+                    {"evidence_id": "retrieved-unannotated", "label": "neutral"},
+                ],
+                gold_nli=[{"evidence_id": "gold-supported", "label": "entailment"}],
+            ),
+            _prediction(
+                "claim-insufficient",
+                "Not Enough Evidence",
+                ["gold-insufficient"],
+                nli=[],
+                gold_nli=[],
+            ),
+        ],
+    }
+
+
+def _write_inputs(tmp_path, *, examples=None, bundle=None, manifest_hash=None):
+    dataset_path = tmp_path / "fixture.jsonl"
+    records = _dataset_payload() if examples is None else examples
+    dataset_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    digest = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    prediction_path = tmp_path / "fixture-predictions.json"
+    prediction_path.write_text(
+        json.dumps(_bundle_payload() if bundle is None else bundle), encoding="utf-8"
+    )
+    manifest = DatasetManifest(
+        dataset_id="synthetic-av-test",
+        family=DatasetFamily.AVERITEC,
+        version="pilot-1",
+        license="CC BY-NC 4.0",
+        citation="Synthetic fixture; not a benchmark citation.",
+        source_url="https://example.org/synthetic-dataset",
+        sha256=manifest_hash,
+    )
+    return dataset_path, prediction_path, manifest, digest
+
+
+def _run(tmp_path, **kwargs):
+    dataset_path, prediction_path, manifest, digest = _write_inputs(tmp_path, **kwargs)
+    result = run_evaluation(
+        dataset_path,
+        manifest,
+        prediction_path,
+        split="test",
+        metric_config=MetricConfig(precision_k=2, recall_k=2, mrr_k=2),
+    )
+    return result, dataset_path, prediction_path, digest
+
+
+def test_scores_existing_metrics_and_counts_unannotated_retrieval_separately(tmp_path) -> None:
+    result, _, _, _ = _run(tmp_path)
+    assert result.run["evaluation_origin_declaration"] == "synthetic_test"
+    assert result.dataset["family"] == "averitec"
+    assert result.dataset["split_validation"] == "official_splits_preserved_no_ai_specific_regrouping"
+    assert result.retrieval.precision_at_k.value == pytest.approx(0.5)
+    assert result.retrieval.recall_at_k.value == pytest.approx(1.0)
+    assert result.retrieval.mean_reciprocal_rank_at_k.value == pytest.approx(1.0)
+    assert result.gold_pair_nli.classification.accuracy.value == pytest.approx(1.0)
+    assert result.counts["retrieved_evidence_without_gold_annotation"] == 1
+    assert result.retrieved_nli.unannotated_retrieved_evidence_count == 1
+    assert result.counts["retrieved_nli_unscored_no_gold_annotation"] == 1
+    assert result.counts["retrieved_nli_predictions_unscored_without_gold"] == 1
+    assert result.retrieved_nli.scored_pair_count == 1
+    assert result.retrieved_nli.gold_pair_count == 2
+    assert result.retrieved_nli.missing_prediction_count == 1
+
+
+def test_missing_retrieved_nli_label_is_unavailable_in_insufficient_stratum(tmp_path) -> None:
+    bundle = _bundle_payload()
+    bundle["predictions"][1]["retrieved_nli_predictions"] = [
+        {"evidence_id": "gold-insufficient", "label": None}
+    ]
+    result, *_ = _run(tmp_path, bundle=bundle)
+    strata = {item.stratum: item for item in result.insufficient_evidence.evidence_strata}
+    assert strata["nli_label_unavailable"].count == 1
+    assert strata["relevant_conflicting_nli"].count == 0
+
+
+def test_gold_pair_and_retrieved_nli_are_scored_as_distinct_populations(tmp_path) -> None:
+    bundle = _bundle_payload()
+    bundle["predictions"][0]["gold_pair_nli_predictions"] = []
+    result, *_ = _run(tmp_path, bundle=bundle)
+    assert result.gold_pair_nli.gold_pair_count == 2
+    assert result.gold_pair_nli.scored_pair_count == 0
+    assert result.gold_pair_nli.missing_prediction_count == 2
+    assert result.retrieved_nli.scored_pair_count == 1
+
+
+@pytest.mark.parametrize(
+    ("bundle_mutation", "message"),
+    [
+        (lambda b: b["predictions"].pop(), "missing=.*claim-insufficient"),
+        (
+            lambda b: b["predictions"].append(
+                _prediction("unexpected", "Not Enough Evidence", [])
+            ),
+            "unexpected=.*unexpected",
+        ),
+        (lambda b: b["dataset"].update(version="other"), "dataset version"),
+        (lambda b: b["dataset"].update(family="ai_specific"), "family"),
+        (lambda b: b["dataset"].update(split="train"), "prediction split"),
+    ],
+)
+def test_rejects_bundle_mismatch_and_prediction_id_errors(tmp_path, bundle_mutation, message) -> None:
+    bundle = _bundle_payload()
+    bundle_mutation(bundle)
+    dataset, predictions, manifest, _ = _write_inputs(tmp_path, bundle=bundle)
+    with pytest.raises((EvaluationRunError, PredictionBundleError), match=message):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+def test_rejects_dataset_hash_mismatch(tmp_path) -> None:
+    dataset_path, prediction_path, manifest, _ = _write_inputs(
+        tmp_path, manifest_hash="0" * 64
+    )
+    with pytest.raises(EvaluationRunError, match="does not match"):
+        run_evaluation(dataset_path, manifest, prediction_path, split="test")
+
+
+def test_selected_split_is_explicit_and_empty_selection_fails(tmp_path) -> None:
+    examples = _dataset_payload()
+    examples[0]["split"] = "train"
+    examples[1]["split"] = "train"
+    bundle = _bundle_payload(split="test", predictions=[])
+    dataset, predictions, manifest, _ = _write_inputs(
+        tmp_path, examples=examples, bundle=bundle
+    )
+    with pytest.raises(EvaluationRunError, match="no examples for requested split"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+def test_averitec_official_split_assignments_are_used_as_supplied(tmp_path) -> None:
+    examples = _dataset_payload()
+    train_record = _example("official-train", "Not Enough Evidence", "train-gold", "neutral")
+    train_record["split"] = "train"
+    examples.append(train_record)
+    result, *_ = _run(tmp_path, examples=examples)
+    assert result.counts["dataset_examples_total"] == 3
+    assert result.counts["selected_split_examples"] == 2
+    assert result.dataset["split_validation"] == "official_splits_preserved_no_ai_specific_regrouping"
+
+
+def test_ai_specific_leakage_is_checked_before_requested_split_filtering(tmp_path) -> None:
+    duplicated_claim = "Synthetic duplicated AI claim used only for a leakage test."
+
+    def ai_example(example_id: str, split: str) -> dict:
+        return {
+            "example_id": example_id,
+            "family": "ai_specific",
+            "split": split,
+            "claim": duplicated_claim,
+            "domain": "generative_ai",
+            "verdict": "Not Enough Evidence",
+            "sources": [],
+            "evidence": [],
+            "subclaims": [],
+            "annotations": [
+                {
+                    "annotator_id": annotator_id,
+                    "verdict": "Not Enough Evidence",
+                    "justification": "Synthetic test annotation; no factual label asserted.",
+                    "evidence_ids": [],
+                    "subclaim_evidence": [],
+                }
+                for annotator_id in ("synthetic-annotator-1", "synthetic-annotator-2")
+            ],
+        }
+
+    dataset_path = tmp_path / "ai-leakage.jsonl"
+    dataset_path.write_text(
+        "".join(
+            json.dumps(record) + "\n"
+            for record in (
+                ai_example("train-claim", "train"),
+                ai_example("test-claim", "test"),
+            )
+        ),
+        encoding="utf-8",
+    )
+    manifest = DatasetManifest(
+        dataset_id="synthetic-ai-leakage-fixture",
+        family=DatasetFamily.AI_SPECIFIC,
+        version="synthetic-1",
+        license="Synthetic fixture only",
+        citation="No external dataset; synthetic test fixture.",
+        source_url="https://example.org/synthetic-ai-fixture",
+    )
+    bundle = _bundle_payload(
+        family="ai_specific",
+        version="synthetic-1",
+        predictions=[_prediction("test-claim", "Not Enough Evidence", [])],
+    )
+    bundle["dataset"]["dataset_id"] = manifest.dataset_id
+    bundle_path = tmp_path / "ai-predictions.json"
+    bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="AI-specific dataset leakage validation failed"):
+        run_evaluation(dataset_path, manifest, bundle_path, split="test")
+
+
+def test_rejects_prediction_files_for_wrong_selected_split(tmp_path) -> None:
+    bundle = _bundle_payload(split="train")
+    dataset, predictions, manifest, _ = _write_inputs(tmp_path, bundle=bundle)
+    with pytest.raises(EvaluationRunError, match="prediction split"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+def test_result_has_actual_utc_timestamp_stable_json_and_refuses_overwrite(tmp_path) -> None:
+    result, _, _, _ = _run(tmp_path)
+    timestamp = result.run["timestamp_utc"]
+    assert timestamp.endswith("Z")
+    assert result.to_json() == result.to_json()
+    payload = json.loads(result.to_json())
+    assert payload["run"]["timestamp_utc"] == timestamp
+    assert payload["run"]["byte_for_byte_reproducibility_claimed"] is False
+
+    output = tmp_path / "reports" / "evaluation.json"
+    write_evaluation_result(result, output)
+    assert json.loads(output.read_text(encoding="utf-8"))["dataset"]["sha256_computed"]
+    with pytest.raises(EvaluationRunError, match="Refusing to overwrite"):
+        write_evaluation_result(result, output)
+
+
+def test_metric_config_rejects_invalid_cutoffs() -> None:
+    for value in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            MetricConfig(precision_k=value)
+
+
+def test_prediction_bundle_hash_is_recorded_and_timestamp_is_per_run(tmp_path) -> None:
+    first, _, prediction_path, dataset_hash = _run(tmp_path)
+    assert first.dataset["sha256_computed"] == dataset_hash
+    assert first.predictions["sha256"] == hashlib.sha256(prediction_path.read_bytes()).hexdigest()
+    assert first.run["software"]["python"]
+    assert first.run["software"]["packages"]
+    # The timestamp is produced by each execution; tests do not require runs to
+    # differ because the documented format has second-level resolution.
+    second, *_ = _run(tmp_path)
+    assert second.run["timestamp_utc"].endswith("Z")
+
+
+def test_bundle_synthetic_declaration_is_preserved_as_self_reported(tmp_path) -> None:
+    result, *_ = _run(tmp_path)
+    assert result.run["origin_declaration_is_self_reported"] is True
+    assert result.run["evaluation_origin_declaration"] == "synthetic_test"

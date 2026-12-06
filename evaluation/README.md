@@ -1,14 +1,123 @@
 # Evaluation package
 
-This package defines the schemas and, in later approved phases, will provide loading, split checks, metrics, execution, reports, and visualizations. It currently contains only record schemas. No evaluation dataset is present, no dataset has been downloaded, and no performance results have been generated.
+This package validates local evaluation datasets, checks split leakage, computes
+the documented metrics, and orchestrates scoring of caller-supplied predictions.
+It does not download datasets, create model predictions, load models, or run
+inference. No benchmark dataset is included in this repository.
 
 ## Dataset families
 
-- **AVeriTeC:** a broader fact-verification benchmark, kept separate in all reports from the AI-specific set. Preserve its original labels and metadata and use the explicit mapping in `schema.AVERI_TEC_LABEL_MAP`. The accepted license recorded in its manifest is CC BY-NC 4.0. No data is redistributed by this repository at this phase.
-- **AI-specific:** an English-only, human-annotated set about generative AI, large language models, AI capabilities, benchmarks and performance, safety and limitations, and research findings. The pilot target is 100 claims, with a later expansion goal of 300–500.
+- **AVeriTeC:** a broader fact-verification benchmark, reported separately from
+  the AI-specific set. The loader preserves original labels and metadata and
+  applies `schema.AVERI_TEC_LABEL_MAP`. The protocol records CC BY-NC 4.0. Dataset
+  licensing and local storage/redistribution arrangements must be reviewed
+  before data is downloaded, copied, or committed.
+- **AI-specific:** an English-language, human-annotated set about generative AI,
+  large language models, AI capabilities, benchmarks and performance, safety
+  and limitations, and research findings. The pilot target is 100 claims, with
+  a later expansion goal of 300–500.
 
-## Phase 1 status
+Schema validation does not mean a dataset has been collected or annotated. See
+[`docs/evaluation_protocol.md`](../docs/evaluation_protocol.md) and
+[`docs/annotation_guide.md`](../docs/annotation_guide.md).
 
-`schema.py` defines dataset manifests, examples, sources, evidence labels, sub-claim attribution, independent annotations, and verdict/NLI labels. Schema validation is not evidence that any dataset has been collected or annotated. See [`docs/evaluation_protocol.md`](../docs/evaluation_protocol.md) and [`docs/annotation_guide.md`](../docs/annotation_guide.md).
+## Local evaluation runner
 
-Dataset licensing and local storage/redistribution arrangements must be reviewed and documented before data is downloaded, copied, or committed. Phase 6 model evaluation additionally requires a separately approved dataset, completed annotations, and a verified license decision.
+`evaluation.predictions.load_prediction_bundle(path)` validates the versioned
+JSON prediction format. `evaluation.runner.run_evaluation(dataset_path, manifest,
+predictions_path, *, split, metric_config=...)` loads and validates the local
+dataset, checks its declared hash when present, selects exactly the requested
+split, requires one prediction record per selected example, and calls the
+existing metric functions. `write_evaluation_result(result, output_path)` writes
+the machine-readable JSON result to a new path and refuses to overwrite an
+existing file.
+
+The bundle format is JSON with `format_version: 1` and these top-level fields:
+
+```json
+{
+  "format_version": 1,
+  "dataset": {
+    "dataset_id": "local-dataset-id",
+    "version": "version-string",
+    "family": "averitec",
+    "split": "test"
+  },
+  "origin_declaration": "synthetic_test",
+  "producer": {
+    "name": "fixture producer",
+    "model_id": null,
+    "model_revision": null,
+    "seed": 17,
+    "configuration": {}
+  },
+  "predictions": [
+    {
+      "example_id": "example-001",
+      "verdict": "Supported",
+      "retrieved_evidence_ids": ["evidence-001"],
+      "gold_pair_nli_predictions": [
+        {"evidence_id": "evidence-001", "label": "entailment"}
+      ],
+      "retrieved_nli_predictions": [
+        {"evidence_id": "evidence-001", "label": "entailment"}
+      ],
+      "subclaim_attributions": [
+        {"subclaim_id": "subclaim-001", "evidence_id": "evidence-001"}
+      ]
+    }
+  ]
+}
+```
+
+Each prediction must include all six fields shown above. An NLI label may be
+`null` to state that it is unavailable; it is never inferred. The prediction
+bundle is joined only to the dataset and split named by its metadata. Evidence
+IDs are scoped to each example, so identical IDs on different claims are not
+pooled. Retrieved evidence without a matching gold annotation remains part of
+retrieval scoring but is counted separately as unannotated and unscored for NLI.
+The result also distinguishes whether an unannotated item had an NLI prediction
+that could not be scored. Only available NLI predictions for matching gold
+evidence are passed as explicit overrides to insufficient-evidence strata.
+
+The declarations `synthetic_test` and `benchmark_candidate` are self-reported
+input metadata, not proof of provenance. The runner preserves the declaration
+and marks it as self-reported in output. Synthetic test fixtures must not be
+reported as benchmark results.
+
+The runner preserves the official split assignments for AVeriTeC. For the
+AI-specific family, it validates leakage across the full loaded dataset before
+selecting a split. Results include dataset and prediction SHA-256 hashes,
+manifest citation/license/source fields, software and local Git provenance,
+metric configuration, the producer seed/configuration, and the actual UTC run
+timestamp. Metric calculations and JSON key ordering are deterministic, but
+output is not claimed to be byte-for-byte reproducible: run timestamps reflect
+the actual execution time.
+
+The runner API is currently a Python API; no command-line entry point is
+provided. Example use after preparing an approved local dataset and predictions:
+
+```python
+from evaluation.runner import run_evaluation, write_evaluation_result
+from evaluation.schema import DatasetFamily, DatasetManifest, EvaluationSplit
+
+manifest = DatasetManifest(
+    dataset_id="local-dataset-id",
+    family=DatasetFamily.AVERITEC,
+    version="version-string",
+    license="CC BY-NC 4.0",
+    citation="Verified dataset citation",
+    source_url="https://example.org/dataset-record",
+)
+result = run_evaluation(
+    "data/processed/evaluation.jsonl",
+    manifest,
+    "evaluation/predictions.json",
+    split=EvaluationSplit.TEST,
+)
+write_evaluation_result(result, "evaluation/reports/run-001.json")
+```
+
+The sample above describes API usage only; it does not provide data, predictions,
+or results. See `evaluation/metrics.py` for the metric definitions and
+`evaluation/runner.py` for run validation and result fields.

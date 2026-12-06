@@ -1,0 +1,517 @@
+"""Deterministic orchestration for local evaluation prediction bundles.
+
+The runner only joins supplied predictions to a local validated dataset and calls
+the existing metric functions. It never loads a model or performs inference.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import platform
+import subprocess
+import sys
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import UTC, datetime
+from enum import Enum
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any, Mapping
+
+from evaluation.data_loader import load_evaluation_dataset
+from evaluation.metrics import (
+    ClassificationMetrics,
+    EvidenceAttributionMetrics,
+    InsufficientEvidenceMetrics,
+    RetrievalMetrics,
+    classification_metrics,
+    evidence_attribution_metrics,
+    insufficient_evidence_metrics,
+    retrieval_metrics,
+)
+from evaluation.predictions import (
+    PredictionBundle,
+    PredictionRecord,
+    load_prediction_bundle,
+)
+from evaluation.schema import (
+    DatasetFamily,
+    DatasetManifest,
+    EvaluationExample,
+    EvaluationSplit,
+    FinalVerdict,
+    NliLabel,
+)
+from evaluation.splits import SplitValidationError, validate_split_leakage
+
+
+class EvaluationRunError(ValueError):
+    """Raised when dataset, split, or prediction inputs cannot form a valid run."""
+
+
+@dataclass(frozen=True, slots=True)
+class MetricConfig:
+    """Retrieval cutoffs; other metric definitions are fixed by evaluation.metrics."""
+
+    precision_k: int = 5
+    recall_k: int = 5
+    mrr_k: int = 10
+
+    def __post_init__(self) -> None:
+        for name in ("precision_k", "recall_k", "mrr_k"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer.")
+
+
+@dataclass(frozen=True, slots=True)
+class NliEvaluationMetrics:
+    classification: ClassificationMetrics
+    gold_pair_count: int
+    scored_pair_count: int
+    missing_prediction_count: int
+    unscored_prediction_count: int
+    unannotated_retrieved_evidence_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationRunResult:
+    """Machine-readable result values plus run and dataset provenance."""
+
+    run: Mapping[str, Any]
+    dataset: Mapping[str, Any]
+    predictions: Mapping[str, Any]
+    counts: Mapping[str, int]
+    retrieval: RetrievalMetrics
+    final_verdict: ClassificationMetrics
+    gold_pair_nli: NliEvaluationMetrics
+    retrieved_nli: NliEvaluationMetrics
+    insufficient_evidence: InsufficientEvidenceMetrics
+    evidence_attribution: EvidenceAttributionMetrics
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible result while preserving undefined metric reasons."""
+        return _json_value({
+            "result_schema_version": 1,
+            "run": self.run,
+            "dataset": self.dataset,
+            "predictions": self.predictions,
+            "counts": self.counts,
+            "metrics": {
+                "retrieval": self.retrieval,
+                "final_verdict": self.final_verdict,
+                "gold_pair_nli": self.gold_pair_nli,
+                "retrieved_nli": self.retrieved_nli,
+                "insufficient_evidence": self.insufficient_evidence,
+                "evidence_attribution": self.evidence_attribution,
+            },
+        })
+
+    def to_json(self) -> str:
+        """Serialize with stable key order; the run timestamp remains actual and variable."""
+        return json.dumps(
+            self.to_dict(),
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            indent=2,
+        ) + "\n"
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            raise EvaluationRunError("Result objects may only contain string mapping keys.")
+        return {key: _json_value(value[key]) for key in sorted(value)}
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        raise EvaluationRunError("Non-finite values cannot be written to an evaluation result.")
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise EvaluationRunError(f"Unsupported result value type: {type(value).__name__}.")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise EvaluationRunError(f"Could not hash local file {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def _requested_split(value: EvaluationSplit | str) -> EvaluationSplit:
+    if isinstance(value, EvaluationSplit):
+        return value
+    if not isinstance(value, str):
+        raise EvaluationRunError("An explicit EvaluationSplit is required.")
+    try:
+        return EvaluationSplit(value)
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in EvaluationSplit)
+        raise EvaluationRunError(f"split must be one of: {allowed}.") from exc
+
+
+def _prediction_index(
+    bundle: PredictionBundle,
+    selected: tuple[EvaluationExample, ...],
+) -> dict[str, PredictionRecord]:
+    expected_ids = {example.example_id for example in selected}
+    records = {record.example_id: record for record in bundle.predictions}
+    actual_ids = set(records)
+    missing = sorted(expected_ids - actual_ids)
+    unexpected = sorted(actual_ids - expected_ids)
+    if missing or unexpected:
+        raise EvaluationRunError(
+            "Prediction IDs must exactly match the selected split; "
+            f"missing={missing}, unexpected={unexpected}."
+        )
+    return records
+
+
+def _nli_metrics(
+    gold_labels: list[NliLabel],
+    predicted_labels: list[NliLabel],
+    *,
+    gold_pair_count: int,
+    unscored_prediction_count: int = 0,
+    unannotated_retrieved_count: int = 0,
+) -> NliEvaluationMetrics:
+    scored_count = len(gold_labels)
+    return NliEvaluationMetrics(
+        classification=classification_metrics(
+            gold_labels,
+            predicted_labels,
+            labels=tuple(NliLabel),
+        ),
+        gold_pair_count=gold_pair_count,
+        scored_pair_count=scored_count,
+        missing_prediction_count=gold_pair_count - scored_count,
+        unscored_prediction_count=unscored_prediction_count,
+        unannotated_retrieved_evidence_count=unannotated_retrieved_count,
+    )
+
+
+def _software_versions() -> dict[str, str | None]:
+    packages = (
+        "ai-reality-check",
+        "streamlit",
+        "pandas",
+        "sentence-transformers",
+        "faiss-cpu",
+        "transformers",
+        "scikit-learn",
+        "plotly",
+        "pytest",
+    )
+    versions: dict[str, str | None] = {}
+    for package in packages:
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def _git_provenance() -> tuple[str | None, bool | None]:
+    repository = Path(__file__).resolve().parents[1]
+    try:
+        commit_result = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repository,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=3,
+        )
+        status_result = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repository,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    return commit_result.stdout.strip(), bool(status_result.stdout.strip())
+
+
+def _producer_metadata(bundle: PredictionBundle) -> dict[str, Any]:
+    return {
+        "name": bundle.producer_name,
+        "model_id": bundle.model_id,
+        "model_revision": bundle.model_revision,
+        "seed": bundle.seed,
+        "configuration": dict(bundle.configuration),
+    }
+
+
+def run_evaluation(
+    dataset_path: str | Path,
+    manifest: DatasetManifest,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+    metric_config: MetricConfig = MetricConfig(),
+) -> EvaluationRunResult:
+    """Score a prediction bundle on one explicit split of a validated local dataset.
+
+    AI-specific leakage is checked across the full dataset before split filtering.
+    AVeriTeC split assignments are retained as supplied and are never reassigned.
+    The call reads local files only; model inference and network access are absent.
+    """
+    if not isinstance(manifest, DatasetManifest):
+        raise EvaluationRunError("manifest must be a validated DatasetManifest instance.")
+    if not isinstance(metric_config, MetricConfig):
+        raise EvaluationRunError("metric_config must be a MetricConfig instance.")
+    selected_split = _requested_split(split)
+    dataset_file = Path(dataset_path)
+    prediction_file = Path(predictions_path)
+    if not dataset_file.is_file():
+        raise EvaluationRunError(f"Evaluation dataset file was not found: {dataset_file}")
+    if not prediction_file.is_file():
+        raise EvaluationRunError(f"Prediction file was not found: {prediction_file}")
+
+    dataset_digest = _sha256_file(dataset_file)
+    if manifest.sha256 is not None and dataset_digest.lower() != manifest.sha256.lower():
+        raise EvaluationRunError(
+            "Dataset SHA-256 does not match the supplied manifest: "
+            f"expected {manifest.sha256}, computed {dataset_digest}."
+        )
+    loaded = load_evaluation_dataset(dataset_file, manifest)
+    if manifest.family == DatasetFamily.AI_SPECIFIC:
+        try:
+            validate_split_leakage(loaded.examples)
+        except SplitValidationError as exc:
+            raise EvaluationRunError(
+                f"AI-specific dataset leakage validation failed: {exc}"
+            ) from exc
+
+    bundle = load_prediction_bundle(prediction_file)
+    identity_mismatches = []
+    if bundle.dataset_id != manifest.dataset_id:
+        identity_mismatches.append(
+            f"dataset_id {bundle.dataset_id!r} != {manifest.dataset_id!r}"
+        )
+    if bundle.dataset_version != manifest.version:
+        identity_mismatches.append(
+            f"dataset version {bundle.dataset_version!r} != {manifest.version!r}"
+        )
+    if bundle.family != manifest.family:
+        identity_mismatches.append(
+            f"family {bundle.family.value!r} != {manifest.family.value!r}"
+        )
+    if bundle.split != selected_split:
+        identity_mismatches.append(
+            f"prediction split {bundle.split.value!r} != requested split {selected_split.value!r}"
+        )
+    if identity_mismatches:
+        raise EvaluationRunError(
+            "Prediction bundle does not match the requested dataset/run: "
+            + "; ".join(identity_mismatches)
+            + "."
+        )
+
+    selected_examples = tuple(
+        example for example in loaded.examples if example.split == selected_split
+    )
+    if not selected_examples:
+        raise EvaluationRunError(
+            f"Dataset contains no examples for requested split {selected_split.value!r}."
+        )
+    predictions = _prediction_index(bundle, selected_examples)
+
+    ranked_by_query: dict[str, tuple[str, ...]] = {}
+    relevant_by_query: dict[str, tuple[str, ...]] = {}
+    gold_pair_true: list[NliLabel] = []
+    gold_pair_pred: list[NliLabel] = []
+    retrieved_nli_true: list[NliLabel] = []
+    retrieved_nli_pred: list[NliLabel] = []
+    retrieved_nli_overrides: dict[tuple[str, str], NliLabel] = {}
+    gold_pair_total = 0
+    retrieved_annotated_total = 0
+    unannotated_retrieval_total = 0
+    unscored_retrieved_nli_predictions = 0
+    attribution_tuples: list[tuple[str, str, str]] = []
+
+    for example in selected_examples:
+        prediction = predictions[example.example_id]
+        gold_by_id = {item.evidence_id: item for item in example.evidence}
+        ranked_by_query[example.example_id] = prediction.retrieved_evidence_ids
+        relevant_by_query[example.example_id] = tuple(
+            item.evidence_id for item in example.evidence if item.relevant_to_claim
+        )
+
+        gold_pair_predictions = {
+            item.evidence_id: item.label for item in prediction.gold_pair_nli_predictions
+        }
+        unexpected_gold_pair_ids = set(gold_pair_predictions) - set(gold_by_id)
+        if unexpected_gold_pair_ids:
+            raise EvaluationRunError(
+                f"Gold-pair NLI predictions for {example.example_id!r} reference evidence "
+                f"without gold annotation: {', '.join(sorted(unexpected_gold_pair_ids))}."
+            )
+        gold_pair_total += len(example.evidence)
+        for evidence in example.evidence:
+            predicted_label = gold_pair_predictions.get(evidence.evidence_id)
+            if predicted_label is not None:
+                gold_pair_true.append(evidence.nli_label)
+                gold_pair_pred.append(predicted_label)
+
+        retrieved_nli_predictions = {
+            item.evidence_id: item.label for item in prediction.retrieved_nli_predictions
+        }
+        retrieved_ids = set(prediction.retrieved_evidence_ids)
+        unannotated_ids = retrieved_ids - set(gold_by_id)
+        unannotated_retrieval_total += len(retrieved_ids - set(gold_by_id))
+        unscored_retrieved_nli_predictions += sum(
+            evidence_id in unannotated_ids and label is not None
+            for evidence_id, label in retrieved_nli_predictions.items()
+        )
+        annotated_retrieved_ids = retrieved_ids & set(gold_by_id)
+        retrieved_annotated_total += len(annotated_retrieved_ids)
+        for evidence_id in annotated_retrieved_ids:
+            predicted_label = retrieved_nli_predictions.get(evidence_id)
+            if predicted_label is not None:
+                retrieved_nli_true.append(gold_by_id[evidence_id].nli_label)
+                retrieved_nli_pred.append(predicted_label)
+                retrieved_nli_overrides[(example.example_id, evidence_id)] = predicted_label
+
+        attribution_tuples.extend(
+            (example.example_id, subclaim_id, evidence_id)
+            for subclaim_id, evidence_id in prediction.subclaim_attributions
+        )
+
+    retrieval_result = retrieval_metrics(
+        ranked_by_query,
+        relevant_by_query,
+        precision_k=metric_config.precision_k,
+        recall_k=metric_config.recall_k,
+        mrr_k=metric_config.mrr_k,
+    )
+    final_verdict_result = classification_metrics(
+        [example.verdict for example in selected_examples],
+        [predictions[example.example_id].verdict for example in selected_examples],
+        labels=tuple(FinalVerdict),
+    )
+    gold_pair_result = _nli_metrics(
+        gold_pair_true,
+        gold_pair_pred,
+        gold_pair_count=gold_pair_total,
+    )
+    retrieved_nli_result = _nli_metrics(
+        retrieved_nli_true,
+        retrieved_nli_pred,
+        gold_pair_count=retrieved_annotated_total,
+        unscored_prediction_count=unscored_retrieved_nli_predictions,
+        unannotated_retrieved_count=unannotated_retrieval_total,
+    )
+    insufficient_result = insufficient_evidence_metrics(
+        selected_examples,
+        {example_id: prediction.verdict for example_id, prediction in predictions.items()},
+        evidence_nli_labels=retrieved_nli_overrides,
+    )
+    attribution_result = evidence_attribution_metrics(selected_examples, attribution_tuples)
+
+    git_commit, git_worktree_dirty = _git_provenance()
+    timestamp = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    run_metadata = {
+        "timestamp_utc": timestamp,
+        "evaluation_origin_declaration": bundle.origin_declaration,
+        "origin_declaration_is_self_reported": True,
+        "split": selected_split.value,
+        "metric_configuration": {
+            "precision_k": metric_config.precision_k,
+            "recall_k": metric_config.recall_k,
+            "mrr_k": metric_config.mrr_k,
+        },
+        "random_seeds": {"prediction_producer": bundle.seed, "runner": None},
+        "producer": _producer_metadata(bundle),
+        "software": {
+            "python": sys.version,
+            "packages": _software_versions(),
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "git_commit": git_commit,
+            "git_worktree_dirty": git_worktree_dirty,
+        },
+        "metric_calculations_are_deterministic": True,
+        "serialized_key_order_is_stable": True,
+        "byte_for_byte_reproducibility_claimed": False,
+    }
+    dataset_metadata = {
+        "dataset_id": manifest.dataset_id,
+        "family": manifest.family.value,
+        "version": manifest.version,
+        "license": manifest.license,
+        "citation": manifest.citation,
+        "source_url": manifest.source_url,
+        "sha256_declared": manifest.sha256,
+        "sha256_computed": dataset_digest,
+        "filename": dataset_file.name,
+        "split_validation": (
+            "ai_specific_cross_split_check_passed"
+            if manifest.family == DatasetFamily.AI_SPECIFIC
+            else "official_splits_preserved_no_ai_specific_regrouping"
+        ),
+    }
+    prediction_metadata = {
+        "filename": bundle.source_name,
+        "sha256": bundle.sha256,
+        "format_version": 1,
+    }
+    counts = {
+        "dataset_examples_total": len(loaded.examples),
+        "selected_split_examples": len(selected_examples),
+        "prediction_records": len(bundle.predictions),
+        "gold_pair_nli_pairs": gold_pair_total,
+        "gold_pair_nli_scored_pairs": len(gold_pair_true),
+        "gold_pair_nli_missing_predictions": gold_pair_total - len(gold_pair_true),
+        "retrieved_evidence_items": sum(len(ids) for ids in ranked_by_query.values()),
+        "retrieved_evidence_without_gold_annotation": unannotated_retrieval_total,
+        "retrieved_nli_annotated_pairs": retrieved_annotated_total,
+        "retrieved_nli_scored_pairs": len(retrieved_nli_true),
+        "retrieved_nli_missing_predictions": retrieved_annotated_total - len(retrieved_nli_true),
+        "retrieved_nli_unscored_no_gold_annotation": unannotated_retrieval_total,
+        "retrieved_nli_predictions_unscored_without_gold": unscored_retrieved_nli_predictions,
+    }
+
+    return EvaluationRunResult(
+        run=run_metadata,
+        dataset=dataset_metadata,
+        predictions=prediction_metadata,
+        counts=counts,
+        retrieval=retrieval_result,
+        final_verdict=final_verdict_result,
+        gold_pair_nli=gold_pair_result,
+        retrieved_nli=retrieved_nli_result,
+        insufficient_evidence=insufficient_result,
+        evidence_attribution=attribution_result,
+    )
+
+
+def write_evaluation_result(
+    result: EvaluationRunResult,
+    output_path: str | Path,
+) -> None:
+    """Write a JSON result to a new local path; existing files are never overwritten."""
+    if not isinstance(result, EvaluationRunResult):
+        raise EvaluationRunError("result must be an EvaluationRunResult instance.")
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(result.to_json())
+    except FileExistsError as exc:
+        raise EvaluationRunError(f"Refusing to overwrite existing evaluation result: {path}") from exc
+    except OSError as exc:
+        raise EvaluationRunError(f"Could not write evaluation result {path}: {exc}") from exc
