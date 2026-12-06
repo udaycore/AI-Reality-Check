@@ -1,0 +1,126 @@
+{
+  "format_version": 1,
+  "dataset": {
+    "dataset_id": "ai-reality-check-manual-synthetic-v1",
+    "version": "synthetic-1.0",
+    "family": "ai_specific",
+    "split": "test"
+  },
+  "origin_declaration": "synthetic_test",
+  "producer": {
+    "name": "manually authored synthetic test predictions",
+    "model_id": null,
+    "model_revision": null,
+    "seed": null,
+    "configuration": {
+      "fixture_only": true,
+      "model_inference_performed": false
+    }
+  },
+  "predictions": [
+    {
+      "example_id": "synthetic-supported-a",
+      "verdict": "Supported",
+      "retrieved_evidence_ids": [
+        "synthetic-evidence-a"
+      ],
+      "gold_pair_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-a",
+          "label": "entailment"
+        }
+      ],
+      "retrieved_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-a",
+          "label": "entailment"
+        }
+      ],
+      "subclaim_attributions": [
+        {
+          "subclaim_id": "synthetic-subclaim-a",
+          "evidence_id": "synthetic-evidence-a"
+        }
+      ]
+    },
+    {
+      "example_id": "synthetic-refuted-b",
+      "verdict": "Refuted",
+      "retrieved_evidence_ids": [
+        "synthetic-evidence-b"
+      ],
+      "gold_pair_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-b",
+          "label": "contradiction"
+        }
+      ],
+      "retrieved_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-b",
+          "label": "contradiction"
+        }
+      ],
+      "subclaim_attributions": [
+        {
+          "subclaim_id": "synthetic-subclaim-b",
+          "evidence_id": "synthetic-evidence-b"
+        }
+      ]
+    },
+    {
+      "example_id": "synthetic-insufficient-c",
+      "verdict": "Not Enough Evidence",
+      "retrieved_evidence_ids": [
+        "synthetic-evidence-c"
+      ],
+      "gold_pair_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-c",
+          "label": "neutral"
+        }
+      ],
+      "retrieved_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-c",
+          "label": "neutral"
+        }
+      ],
+      "subclaim_attributions": [
+        {
+          "subclaim_id": "synthetic-subclaim-c",
+          "evidence_id": "synthetic-evidence-c"
+        }
+      ]
+    },
+    {
+      "example_id": "synthetic-conflicting-d",
+      "verdict": "Conflicting Evidence",
+      "retrieved_evidence_ids": [
+        "synthetic-evidence-d1"
+      ],
+      "gold_pair_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-d1",
+          "label": "entailment"
+        },
+        {
+          "evidence_id": "synthetic-evidence-d2",
+          "label": "contradiction"
+        }
+      ],
+      "retrieved_nli_predictions": [
+        {
+          "evidence_id": "synthetic-evidence-d1",
+          "label": "entailment"
+        }
+      ],
+      "subclaim_attributions": [
+        {
+          "subclaim_id": "synthetic-subclaim-d",
+          "evidence_id": "synthetic-evidence-d1"
+        }
+      ]
+    }
+  ]
+}

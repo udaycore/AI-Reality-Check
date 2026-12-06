@@ -131,10 +131,12 @@ license, citation, and source URL fields. The source URL is provenance only and
 is never requested over the network. AVeriTeC manifests must declare CC BY-NC
 4.0, as enforced by the dataset schema.
 
-Each uploaded file is limited to 50 MiB. The app checks each upload's reported
-size before reading its bytes, then uses generated filenames inside a temporary
-directory that is removed after both successful and failed runs. User supplied
-filenames are not used as filesystem paths. Evaluation calls the existing
+The Streamlit server upload limit is configured as 50 MiB per file in
+`.streamlit/config.toml`; the Evaluation page independently checks each
+upload's reported size before reading its bytes. It then uses generated
+filenames inside a temporary directory that is removed after both successful
+and failed runs. User supplied filenames are not used as filesystem paths.
+Evaluation calls the existing
 `run_evaluation()` implementation and does not load verification models or
 perform inference. The existing claim dashboard remains a separate navigation
 choice.
