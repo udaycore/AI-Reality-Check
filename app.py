@@ -1,25 +1,30 @@
 """Streamlit dashboard for the AI Reality Check project."""
 
+from __future__ import annotations
+
 import logging
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import streamlit as st
 
-from src.data_loader import EvidenceDataError
-from src.config import VerificationSettings
-from src.embeddings import ModelLoadError
-from src.evidence_retrieval import EvidenceRetrievalError
-from src.nli_classifier import NLIError
-from src.report_generator import EvidenceReportItem, create_report, is_safe_source_url
+from src.evaluation_ui import render_evaluation_page
 from src.ui_logic import MAX_CLAIM_LENGTH, submission_message, validate_claim
-from src.verdict_engine import VerificationResult
-from src.verification_engine import ClaimVerificationEngine
+
+if TYPE_CHECKING:
+    from src.config import VerificationSettings
+    from src.report_generator import EvidenceReportItem
+    from src.verdict_engine import VerificationResult
 
 LOGGER = logging.getLogger(__name__)
+
+
 @st.cache_resource(show_spinner=False)
 def get_verification_engine(settings: VerificationSettings):
     """Cache one local corpus index and lazily loaded model adapters per configuration."""
+    from src.verification_engine import ClaimVerificationEngine
+
     return ClaimVerificationEngine.from_file(
         settings.evidence_file,
         embedding_model=settings.embedding_model,
@@ -75,6 +80,12 @@ def render_header() -> None:
 
 def render_claim_input() -> VerificationResult | None:
     """Render claim input and run the configured evidence pipeline when available."""
+    from src.config import VerificationSettings
+    from src.data_loader import EvidenceDataError
+    from src.embeddings import ModelLoadError
+    from src.evidence_retrieval import EvidenceRetrievalError
+    from src.nli_classifier import NLIError
+
     st.subheader("Submit a claim")
     st.caption("Enter a specific, checkable statement about artificial intelligence.")
     with st.form("claim_form", clear_on_submit=False):
@@ -121,6 +132,8 @@ def render_claim_input() -> VerificationResult | None:
 
 def render_results(result: VerificationResult | None = None) -> None:
     """Render a sourced result, or honest placeholders when no analysis ran."""
+    from src.report_generator import create_report
+
     st.divider()
     st.subheader("Verification results")
     st.caption("Every displayed result is tied to evidence retrieved from the configured local corpus.")
@@ -160,6 +173,8 @@ def render_results(result: VerificationResult | None = None) -> None:
 
 def _render_evidence_record(record: EvidenceReportItem) -> None:
     """Render one passage with its original source and safe source link."""
+    from src.report_generator import is_safe_source_url
+
     with st.container(border=True):
         st.markdown(f"**NLI relation:** {record.relation.title()}")
         st.write(record.text)
@@ -205,9 +220,19 @@ def main() -> None:
     """Build and run the dashboard."""
     configure_page()
     render_header()
-    result = render_claim_input()
-    render_results(result)
-    render_methodology()
+    section = st.radio(
+        "Application section",
+        options=("Dashboard", "Evaluation"),
+        horizontal=True,
+        label_visibility="collapsed",
+        key="application_section",
+    )
+    if section == "Evaluation":
+        render_evaluation_page()
+    else:
+        result = render_claim_input()
+        render_results(result)
+        render_methodology()
 
 
 if __name__ == "__main__":

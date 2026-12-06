@@ -1,0 +1,396 @@
+"""Synthetic-only tests for evaluation uploads and rendering."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from evaluation.runner import (
+    EvaluationRunError,
+    PredictionAlignmentError,
+    run_evaluation,
+)
+from evaluation.schema import DatasetFamily, DatasetManifest, EvaluationSplit
+from src import evaluation_ui
+from src.evaluation_ui import (
+    MAX_UPLOAD_BYTES,
+    EvaluationUIError,
+    evaluate_uploaded_files,
+)
+
+
+class FakeUpload:
+    def __init__(self, name: str, contents: bytes, *, reported_size: int | None = None):
+        self.name = name
+        self._contents = contents
+        self.size = len(contents) if reported_size is None else reported_size
+        self.read_calls = 0
+
+    def getvalue(self) -> bytes:
+        self.read_calls += 1
+        return self._contents
+
+
+def _dataset_records() -> list[dict]:
+    return [
+        {
+            "example_id": "synthetic-claim-1",
+            "family": "averitec",
+            "split": "test",
+            "claim": "Synthetic fixture claim.",
+            "domain": None,
+            "verdict": "Not Enough Evidence",
+            "original_label": "Not Enough Evidence",
+            "sources": [],
+            "evidence": [],
+            "subclaims": [],
+            "annotations": [],
+        }
+    ]
+
+
+def _prediction_bundle(predictions: list[dict] | None = None) -> dict:
+    return {
+        "format_version": 1,
+        "dataset": {
+            "dataset_id": "synthetic-ui-fixture",
+            "version": "synthetic-1",
+            "family": "averitec",
+            "split": "test",
+        },
+        "origin_declaration": "synthetic_test",
+        "producer": {
+            "name": "synthetic test fixture",
+            "model_id": None,
+            "model_revision": None,
+            "seed": 41,
+            "configuration": {"fixture": True},
+        },
+        "predictions": predictions
+        if predictions is not None
+        else [
+            {
+                "example_id": "synthetic-claim-1",
+                "verdict": "Not Enough Evidence",
+                "retrieved_evidence_ids": [],
+                "gold_pair_nli_predictions": [],
+                "retrieved_nli_predictions": [],
+                "subclaim_attributions": [],
+            }
+        ],
+    }
+
+
+def _uploads(*, records=None, bundle=None):
+    dataset_bytes = "".join(
+        json.dumps(record) + "\n" for record in (_dataset_records() if records is None else records)
+    ).encode("utf-8")
+    prediction_bytes = json.dumps(
+        _prediction_bundle() if bundle is None else bundle
+    ).encode("utf-8")
+    return (
+        FakeUpload("fixture.jsonl", dataset_bytes),
+        FakeUpload("fixture-predictions.json", prediction_bytes),
+    )
+
+
+def _manifest_kwargs(**overrides) -> dict:
+    values = {
+        "dataset_id": "synthetic-ui-fixture",
+        "family": DatasetFamily.AVERITEC,
+        "version": "synthetic-1",
+        "license": "CC BY-NC 4.0",
+        "citation": "Synthetic unit-test fixture; no external source.",
+        "source_url": "https://example.org/synthetic-unit-test-fixture",
+        "sha256": None,
+        "split": EvaluationSplit.TEST,
+    }
+    values.update(overrides)
+    return values
+
+
+def _evaluate_fixture(dataset_upload=None, prediction_upload=None, **overrides):
+    if dataset_upload is None or prediction_upload is None:
+        dataset_upload, prediction_upload = _uploads()
+    return evaluate_uploaded_files(
+        dataset_upload,
+        prediction_upload,
+        **_manifest_kwargs(**overrides),
+    )
+
+
+def _make_synthetic_result():
+    """Build an actual runner result from local synthetic bytes for AppTest."""
+    with __import__("tempfile").TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        dataset_path = root / "fixture.jsonl"
+        prediction_path = root / "fixture.json"
+        dataset_path.write_bytes(_uploads()[0].getvalue())
+        prediction_path.write_bytes(_uploads()[1].getvalue())
+        manifest = DatasetManifest(
+            dataset_id="synthetic-ui-fixture",
+            family=DatasetFamily.AVERITEC,
+            version="synthetic-1",
+            license="CC BY-NC 4.0",
+            citation="Synthetic unit-test fixture; no external source.",
+            source_url="https://example.org/synthetic-unit-test-fixture",
+        )
+        return run_evaluation(dataset_path, manifest, prediction_path, split=EvaluationSplit.TEST)
+
+
+def test_valid_uploads_run_real_runner_and_temp_files_are_removed(monkeypatch) -> None:
+    actual_runner = evaluation_ui.run_evaluation
+    staged_paths: list[Path] = []
+
+    def inspect_staging(dataset_path, manifest, prediction_path, *, split):
+        assert dataset_path.is_file()
+        assert prediction_path.is_file()
+        assert dataset_path.name == "dataset.jsonl"
+        assert prediction_path.name == "predictions.json"
+        assert manifest.dataset_id == "synthetic-ui-fixture"
+        assert split == EvaluationSplit.TEST
+        staged_paths.append(dataset_path.parent)
+        return actual_runner(dataset_path, manifest, prediction_path, split=split)
+
+    monkeypatch.setattr(evaluation_ui, "run_evaluation", inspect_staging)
+    result = _evaluate_fixture()
+
+    assert result.dataset["family"] == "averitec"
+    assert result.run["evaluation_origin_declaration"] == "synthetic_test"
+    assert staged_paths and all(not path.exists() for path in staged_paths)
+
+
+@pytest.mark.parametrize("extension", [".csv", ".ndjson"])
+def test_csv_and_ndjson_dataset_uploads_are_supported(extension: str) -> None:
+    if extension == ".csv":
+        buffer = io.StringIO(newline="")
+        writer = csv.DictWriter(
+            buffer,
+            fieldnames=(
+                "example_id", "family", "split", "claim", "domain", "verdict",
+                "sources", "evidence", "original_label",
+            ),
+        )
+        writer.writeheader()
+        writer.writerow({
+            "example_id": "synthetic-claim-1",
+            "family": "averitec",
+            "split": "test",
+            "claim": "Synthetic fixture claim.",
+            "domain": "",
+            "verdict": "Not Enough Evidence",
+            "sources": "[]",
+            "evidence": "[]",
+            "original_label": "Not Enough Evidence",
+        })
+        contents = buffer.getvalue().encode("utf-8")
+    else:
+        contents = _uploads()[0].getvalue()
+    dataset_upload = FakeUpload(f"fixture{extension}", contents)
+    result = _evaluate_fixture(dataset_upload, _uploads()[1])
+    assert result.counts["selected_split_examples"] == 1
+
+
+def test_temp_files_are_removed_when_runner_raises(monkeypatch) -> None:
+    staged_paths: list[Path] = []
+
+    def fail_after_staging(dataset_path, *_args, **_kwargs):
+        assert dataset_path.is_file()
+        staged_paths.append(dataset_path.parent)
+        raise EvaluationRunError("synthetic runner failure")
+
+    monkeypatch.setattr(evaluation_ui, "run_evaluation", fail_after_staging)
+    with pytest.raises(EvaluationRunError, match="synthetic runner failure"):
+        _evaluate_fixture()
+    assert staged_paths and all(not path.exists() for path in staged_paths)
+
+
+def test_size_limit_is_checked_before_upload_contents_are_read() -> None:
+    oversized_dataset = FakeUpload("too-large.jsonl", b"", reported_size=MAX_UPLOAD_BYTES + 1)
+    valid_prediction = FakeUpload("predictions.json", b"{}")
+    with pytest.raises(EvaluationUIError, match="50 MiB upload limit"):
+        evaluate_uploaded_files(oversized_dataset, valid_prediction, **_manifest_kwargs())
+    assert oversized_dataset.read_calls == 0
+    assert valid_prediction.read_calls == 0
+
+    valid_dataset = FakeUpload("fixture.jsonl", b"{}")
+    oversized_prediction = FakeUpload("too-large.json", b"", reported_size=MAX_UPLOAD_BYTES + 1)
+    with pytest.raises(EvaluationUIError, match="50 MiB upload limit"):
+        evaluate_uploaded_files(valid_dataset, oversized_prediction, **_manifest_kwargs())
+    assert valid_dataset.read_calls == 0
+    assert oversized_prediction.read_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("dataset_name", "prediction_name", "message"),
+    [
+        ("fixture.txt", "predictions.json", "dataset file must use"),
+        ("fixture.csv", "predictions.jsonl", "prediction bundle file must use"),
+    ],
+)
+def test_unsupported_extensions_are_rejected_before_reading(
+    dataset_name: str, prediction_name: str, message: str
+) -> None:
+    dataset_upload = FakeUpload(dataset_name, b"unused")
+    prediction_upload = FakeUpload(prediction_name, b"unused")
+    with pytest.raises(EvaluationUIError, match=message):
+        evaluate_uploaded_files(dataset_upload, prediction_upload, **_manifest_kwargs())
+    assert dataset_upload.read_calls == 0
+    assert prediction_upload.read_calls == 0
+
+
+def test_invalid_manifest_is_rejected_before_upload_contents_are_read() -> None:
+    dataset_upload, prediction_upload = _uploads()
+    with pytest.raises(EvaluationUIError, match="manifest or selection is invalid"):
+        evaluate_uploaded_files(
+            dataset_upload,
+            prediction_upload,
+            **_manifest_kwargs(license="unknown license"),
+        )
+    assert dataset_upload.read_calls == 0
+    assert prediction_upload.read_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("dataset_bytes", "prediction_bytes", "message"),
+    [
+        (b"{ malformed\n", json.dumps(_prediction_bundle()).encode(), "invalid JSON"),
+        (
+            "".join(json.dumps(record) + "\n" for record in _dataset_records()).encode(),
+            b"{ malformed",
+            "Could not read prediction JSON",
+        ),
+    ],
+)
+def test_malformed_uploads_fail_and_cleanup_temp_directories(
+    monkeypatch, dataset_bytes: bytes, prediction_bytes: bytes, message: str
+) -> None:
+    actual_runner = evaluation_ui.run_evaluation
+    staged_paths: list[Path] = []
+
+    def track_runner(dataset_path, *args, **kwargs):
+        staged_paths.append(dataset_path.parent)
+        return actual_runner(dataset_path, *args, **kwargs)
+
+    monkeypatch.setattr(evaluation_ui, "run_evaluation", track_runner)
+    dataset = FakeUpload("fixture.jsonl", dataset_bytes)
+    predictions = FakeUpload("predictions.json", prediction_bytes)
+    with pytest.raises(ValueError, match=message):
+        evaluate_uploaded_files(dataset, predictions, **_manifest_kwargs())
+    assert staged_paths and all(not path.exists() for path in staged_paths)
+
+
+def test_alignment_error_exposes_counts_ids_and_input_coverage(tmp_path) -> None:
+    dataset_upload, _ = _uploads()
+    bundle = _prediction_bundle(
+        predictions=[{
+            "example_id": "unexpected-claim",
+            "verdict": "Not Enough Evidence",
+            "retrieved_evidence_ids": [],
+            "gold_pair_nli_predictions": [],
+            "retrieved_nli_predictions": [],
+            "subclaim_attributions": [],
+        }]
+    )
+    prediction_upload = FakeUpload("predictions.json", json.dumps(bundle).encode())
+    with pytest.raises(PredictionAlignmentError) as caught:
+        _evaluate_fixture(dataset_upload, prediction_upload)
+
+    error = caught.value
+    assert error.expected_ids == ("synthetic-claim-1",)
+    assert error.expected_count == 1
+    assert error.matched_ids == ()
+    assert error.matched_count == 0
+    assert error.missing_ids == ("synthetic-claim-1",)
+    assert error.unexpected_ids == ("unexpected-claim",)
+    assert error.coverage == 0.0
+
+
+def test_alignment_error_display_labels_file_coverage_separately() -> None:
+    script = """
+from evaluation.runner import PredictionAlignmentError
+from src.evaluation_ui import render_prediction_alignment_error
+render_prediction_alignment_error(PredictionAlignmentError(
+    expected_ids=('expected-1', 'expected-2'),
+    matched_ids=('expected-1',),
+    missing_ids=('expected-2',),
+    unexpected_ids=('extra-1',),
+))
+"""
+    app = AppTest.from_string(script).run()
+    rendered = _rendered_text(app)
+    assert not app.exception
+    assert "Prediction-file coverage" in rendered
+    assert "50.0%" in rendered
+    assert "Missing IDs" in rendered
+    assert "Unexpected IDs" in rendered
+    assert "No metrics were calculated" in rendered
+
+
+def test_result_view_shows_all_metric_sections_undefined_values_and_download(monkeypatch) -> None:
+    import streamlit as st
+
+    downloads: list[dict] = []
+    monkeypatch.setattr(
+        st,
+        "download_button",
+        lambda label, **kwargs: downloads.append({"label": label, **kwargs}),
+    )
+    script = """
+from src.evaluation_ui import render_evaluation_result
+from tests.test_evaluation_ui import _make_synthetic_result
+render_evaluation_result(_make_synthetic_result())
+"""
+    app = AppTest.from_string(script).run()
+    rendered = _rendered_text(app)
+    assert not app.exception
+    for section in (
+        "Retrieval",
+        "Final verdict",
+        "NLI classification",
+        "Insufficient-evidence behavior",
+        "Evidence attribution",
+        "Unavailable",
+        "denominator=0",
+        "Prediction-file coverage",
+        "1/1 (100.0%)",
+        "Insufficient-evidence coverage",
+        "not benchmark results",
+        "Confusion matrix",
+        "gold support",
+        "Precision@K",
+    ):
+        assert section in rendered
+    assert len(downloads) == 1
+    assert downloads[0]["file_name"] == "ai-reality-check-evaluation-results.json"
+    assert downloads[0]["mime"] == "application/json"
+    exported = json.loads(downloads[0]["data"])
+    assert exported["run"]["evaluation_origin_declaration"] == "synthetic_test"
+
+
+def _rendered_text(app: AppTest) -> str:
+    values = []
+    for element_type in (
+        "title", "header", "subheader", "markdown", "caption", "text", "info",
+        "warning", "error", "metric", "code", "table",
+    ):
+        values.extend(str(element.value) for element in getattr(app, element_type))
+    values.extend(str(element.label) for element in app.metric)
+    values.extend(str(element.label) for element in app.expander)
+    return "\n".join(values)
+
+
+def test_uploaded_content_over_reported_size_is_rejected_after_read_guard() -> None:
+    oversized_contents = FakeUpload(
+        "fixture.jsonl", b"x" * (MAX_UPLOAD_BYTES + 1), reported_size=1
+    )
+    prediction_upload = FakeUpload("predictions.json", b"{}")
+    with pytest.raises(EvaluationUIError, match="50 MiB upload limit"):
+        evaluate_uploaded_files(oversized_contents, prediction_upload, **_manifest_kwargs())
+    assert oversized_contents.read_calls == 1
+    assert prediction_upload.read_calls == 0

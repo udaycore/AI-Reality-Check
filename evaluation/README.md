@@ -121,3 +121,29 @@ write_evaluation_result(result, "evaluation/reports/run-001.json")
 The sample above describes API usage only; it does not provide data, predictions,
 or results. See `evaluation/metrics.py` for the metric definitions and
 `evaluation/runner.py` for run validation and result fields.
+
+## Streamlit Evaluation page
+
+The application provides a conditional **Dashboard / Evaluation** navigation.
+The Evaluation page accepts a CSV, JSONL, or NDJSON dataset and a version 1 JSON
+prediction bundle. It asks for dataset family, split, and the manifest identity,
+license, citation, and source URL fields. The source URL is provenance only and
+is never requested over the network. AVeriTeC manifests must declare CC BY-NC
+4.0, as enforced by the dataset schema.
+
+Each uploaded file is limited to 50 MiB. The app checks each upload's reported
+size before reading its bytes, then uses generated filenames inside a temporary
+directory that is removed after both successful and failed runs. User supplied
+filenames are not used as filesystem paths. Evaluation calls the existing
+`run_evaluation()` implementation and does not load verification models or
+perform inference. The existing claim dashboard remains a separate navigation
+choice.
+
+Prediction IDs must exactly match the selected split. If they do not, the page
+reports matched/expected prediction coverage and the missing and unexpected ID
+lists, and blocks scoring. This input-alignment coverage is distinct from the
+insufficient-evidence coverage metric. Undefined metric values are shown with
+their denominator and reason. The page offers the resulting JSON through a
+download control without writing a report to a user-selected path. Synthetic
+fixture results are marked as synthetic and must not be reported as benchmark
+results; benchmark provenance declarations remain self-reported.

@@ -43,6 +43,55 @@ def test_initial_dashboard_renders_with_transparent_placeholders() -> None:
     assert "None available" in text
 
 
+def test_evaluation_navigation_does_not_initialize_verification_engine(monkeypatch) -> None:
+    from src.verification_engine import ClaimVerificationEngine
+
+    def fail_if_initialized(*_args, **_kwargs):
+        raise AssertionError("Evaluation navigation must not initialize verification.")
+
+    monkeypatch.setattr(ClaimVerificationEngine, "from_file", fail_if_initialized)
+    app = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    app.radio[0].set_value("Evaluation")
+    app.run()
+    text = rendered_text(app)
+
+    assert not app.exception
+    assert "Evaluation" in text
+    assert "does not load models or run claim verification" in text
+
+
+def test_navigation_back_to_dashboard_restores_claim_ui_without_engine_init(monkeypatch) -> None:
+    from src.verification_engine import ClaimVerificationEngine
+
+    def fail_if_initialized(*_args, **_kwargs):
+        raise AssertionError("Navigation must not initialize the verification engine.")
+
+    monkeypatch.setattr(ClaimVerificationEngine, "from_file", fail_if_initialized)
+    app = AppTest.from_file(APP_PATH, default_timeout=10).run()
+
+    assert app.radio[0].value == "Dashboard"
+    assert len(app.text_area) == 1
+    app.radio[0].set_value("Evaluation")
+    app.run()
+    assert not app.exception
+    assert app.radio[0].value == "Evaluation"
+    assert len(app.text_area) == 0
+
+    app.radio[0].set_value("Dashboard")
+    app.run()
+    text = rendered_text(app)
+
+    assert not app.exception
+    assert app.radio[0].value == "Dashboard"
+    assert len(app.text_area) == 1
+    assert app.text_area[0].label == "Claim"
+    assert "Submit a claim" in text
+    assert "Verification results" in text
+    assert "Not available yet" in text
+    assert "None retrieved" in text
+    assert "None available" in text
+
+
 def test_empty_claim_submission_shows_validation_error() -> None:
     app = run_app("", submit=True)
 

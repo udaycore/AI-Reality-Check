@@ -50,6 +50,31 @@ class EvaluationRunError(ValueError):
     """Raised when dataset, split, or prediction inputs cannot form a valid run."""
 
 
+class PredictionAlignmentError(EvaluationRunError):
+    """Prediction IDs do not exactly match the requested dataset split."""
+
+    def __init__(
+        self,
+        *,
+        expected_ids: tuple[str, ...],
+        matched_ids: tuple[str, ...],
+        missing_ids: tuple[str, ...],
+        unexpected_ids: tuple[str, ...],
+    ) -> None:
+        self.expected_ids = expected_ids
+        self.expected_count = len(expected_ids)
+        self.matched_ids = matched_ids
+        self.matched_count = len(matched_ids)
+        self.missing_ids = missing_ids
+        self.unexpected_ids = unexpected_ids
+        self.coverage = self.matched_count / self.expected_count if self.expected_count else None
+        super().__init__(
+            "Prediction IDs must exactly match the selected split; "
+            f"matched {self.matched_count}/{self.expected_count}, "
+            f"missing={list(missing_ids)}, unexpected={list(unexpected_ids)}."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class MetricConfig:
     """Retrieval cutoffs; other metric definitions are fixed by evaluation.metrics."""
@@ -167,12 +192,14 @@ def _prediction_index(
     expected_ids = {example.example_id for example in selected}
     records = {record.example_id: record for record in bundle.predictions}
     actual_ids = set(records)
-    missing = sorted(expected_ids - actual_ids)
-    unexpected = sorted(actual_ids - expected_ids)
+    missing = tuple(sorted(expected_ids - actual_ids))
+    unexpected = tuple(sorted(actual_ids - expected_ids))
     if missing or unexpected:
-        raise EvaluationRunError(
-            "Prediction IDs must exactly match the selected split; "
-            f"missing={missing}, unexpected={unexpected}."
+        raise PredictionAlignmentError(
+            expected_ids=tuple(sorted(expected_ids)),
+            matched_ids=tuple(sorted(expected_ids & actual_ids)),
+            missing_ids=missing,
+            unexpected_ids=unexpected,
         )
     return records
 
