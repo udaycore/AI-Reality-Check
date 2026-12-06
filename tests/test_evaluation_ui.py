@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -20,6 +21,7 @@ from src import evaluation_ui
 from src.evaluation_ui import (
     MAX_UPLOAD_BYTES,
     EvaluationUIError,
+    evaluate_averitec_uploaded_files,
     evaluate_uploaded_files,
 )
 
@@ -394,3 +396,190 @@ def test_uploaded_content_over_reported_size_is_rejected_after_read_guard() -> N
         evaluate_uploaded_files(oversized_contents, prediction_upload, **_manifest_kwargs())
     assert oversized_contents.read_calls == 1
     assert prediction_upload.read_calls == 0
+
+
+def _averitec_raw_record(claim: str, label: str) -> dict:
+    return {
+        "claim": claim,
+        "label": label,
+        "justification": "Synthetic UI integration fixture only.",
+        "questions": [{
+            "question": "Synthetic question?",
+            "answers": [{
+                "answer": "Synthetic answer.",
+                "answer_type": "Abstractive",
+                "source_url": "https://example.org/synthetic-source",
+            }],
+        }],
+    }
+
+
+def _averitec_uploads(train_rows=None, dev_rows=None):
+    train_rows = train_rows if train_rows is not None else [
+        _averitec_raw_record("Synthetic supported claim.", "Supported")
+    ]
+    dev_rows = dev_rows if dev_rows is not None else [
+        _averitec_raw_record("Synthetic development claim.", "Refuted")
+    ]
+    return (
+        FakeUpload("train.json", json.dumps(train_rows).encode()),
+        FakeUpload("dev.json", json.dumps(dev_rows).encode()),
+    )
+
+
+def _averitec_version(train_upload=None, dev_upload=None):
+    train_upload, dev_upload = train_upload or _averitec_uploads()[0], dev_upload or _averitec_uploads()[1]
+    train_hash = hashlib.sha256(train_upload.getvalue()).hexdigest()[:12]
+    dev_hash = hashlib.sha256(dev_upload.getvalue()).hexdigest()[:12]
+    return f"local-{train_hash}-{dev_hash}"
+
+
+def _averitec_bundle(dataset_id="synthetic-averitec-ui", version=None, split="train"):
+    version = version or _averitec_version()
+    return {
+        "format_version": 1,
+        "dataset": {
+            "dataset_id": dataset_id,
+            "version": version,
+            "family": "averitec",
+            "split": split,
+        },
+        "origin_declaration": "synthetic_test",
+        "producer": {
+            "name": "synthetic UI test fixture",
+            "model_id": None,
+            "model_revision": None,
+            "seed": None,
+            "configuration": {"fixture_only": True, "model_inference_performed": False},
+        },
+        "predictions": [{
+            "example_id": "averitec-train-000001",
+            "verdict": "Supported",
+            "retrieved_evidence_ids": [],
+            "gold_pair_nli_predictions": [],
+            "retrieved_nli_predictions": [],
+            "subclaim_attributions": [],
+        }],
+    }
+
+
+def _averitec_ui_kwargs(**overrides):
+    values = {
+        "dataset_id": "synthetic-averitec-ui",
+        "version": _averitec_version(),
+        "license": "CC BY-NC 4.0",
+        "citation": "Synthetic UI test fixture; no external dataset.",
+        "source_url": "https://example.org/synthetic-averitec-ui",
+        "sha256": None,
+        "split": EvaluationSplit.TRAIN,
+    }
+    values.update(overrides)
+    return values
+
+
+def test_averitec_upload_flow_scores_classification_only_and_cleans_temp_files(monkeypatch):
+    train_upload, dev_upload = _averitec_uploads()
+    bundle = _averitec_bundle()
+    prediction_upload = FakeUpload("predictions.json", json.dumps(bundle).encode())
+    actual_runner = evaluation_ui.run_averitec_classification
+    staged_paths = []
+
+    def inspect_staging(train_path, dev_path, manifest, prediction_path, *, split):
+        assert train_path.name == "train.json" and train_path.is_file()
+        assert dev_path.name == "dev.json" and dev_path.is_file()
+        assert prediction_path.is_file()
+        assert manifest.dataset_id == "synthetic-averitec-ui"
+        staged_paths.extend((train_path.parent, dev_path.parent))
+        return actual_runner(train_path, dev_path, manifest, prediction_path, split=split)
+
+    monkeypatch.setattr(evaluation_ui, "run_averitec_classification", inspect_staging)
+    result = evaluate_averitec_uploaded_files(
+        train_upload,
+        dev_upload,
+        prediction_upload,
+        **_averitec_ui_kwargs(),
+    )
+    assert result.final_verdict.accuracy.value == 1.0
+    assert result.run["official_partition"] == "train"
+    assert all(not path.exists() for path in staged_paths)
+
+
+def test_averitec_upload_size_is_checked_for_every_file_before_any_read():
+    train, dev = _averitec_uploads()
+    too_large_dev = FakeUpload("dev.json", b"", reported_size=MAX_UPLOAD_BYTES + 1)
+    predictions = FakeUpload("predictions.json", b"{}")
+    with pytest.raises(EvaluationUIError, match="50 MiB upload limit"):
+        evaluate_averitec_uploaded_files(
+            train, too_large_dev, predictions, **_averitec_ui_kwargs()
+        )
+    assert train.read_calls == dev.read_calls == too_large_dev.read_calls == predictions.read_calls == 0
+
+
+def test_averitec_upload_rejects_misnamed_partitions_and_malformed_json():
+    train, dev = _averitec_uploads()
+    with pytest.raises(EvaluationUIError, match="named train.json"):
+        evaluate_averitec_uploaded_files(
+            FakeUpload("dev.json", train._contents), dev, FakeUpload("predictions.json", b"{}"),
+            **_averitec_ui_kwargs(),
+        )
+    with pytest.raises(ValueError, match="Could not parse AVeriTeC train JSON"):
+        evaluate_averitec_uploaded_files(
+            FakeUpload("train.json", b"not json"), dev,
+            FakeUpload("predictions.json", json.dumps(_averitec_bundle()).encode()),
+            **_averitec_ui_kwargs(),
+        )
+
+
+def test_averitec_temp_files_are_removed_when_classification_runner_fails(monkeypatch):
+    staged_directories = []
+
+    def fail_after_staging(train_path, dev_path, _manifest, _predictions_path, **_kwargs):
+        assert train_path.is_file() and dev_path.is_file()
+        staged_directories.append(train_path.parent)
+        raise EvaluationRunError("synthetic AVeriTeC runner failure")
+
+    monkeypatch.setattr(evaluation_ui, "run_averitec_classification", fail_after_staging)
+    train, dev = _averitec_uploads()
+    with pytest.raises(EvaluationRunError, match="synthetic AVeriTeC runner failure"):
+        evaluate_averitec_uploaded_files(
+            train,
+            dev,
+            FakeUpload("predictions.json", json.dumps(_averitec_bundle()).encode()),
+            **_averitec_ui_kwargs(),
+        )
+    assert staged_directories and all(not path.exists() for path in staged_directories)
+
+
+def test_averitec_page_displays_classification_only_and_unavailable_groups(monkeypatch):
+    import streamlit as st
+
+    downloads = []
+    monkeypatch.setattr(st, "download_button", lambda label, **kwargs: downloads.append(kwargs))
+    script = """
+from types import SimpleNamespace
+from evaluation.metrics import classification_metrics
+from evaluation.schema import FinalVerdict
+from src.evaluation_ui import render_averitec_result
+metrics = classification_metrics(
+    [FinalVerdict.SUPPORTED], [FinalVerdict.SUPPORTED], labels=tuple(FinalVerdict)
+)
+unavailable = {name: {"status": "unavailable", "reason": "Synthetic fixture has no such annotation."}
+    for name in ("retrieval", "gold_pair_nli", "retrieved_nli", "insufficient_evidence", "evidence_attribution")}
+result = SimpleNamespace(
+    run={"evaluation_origin_declaration": "synthetic_test", "official_partition": "train", "split": "train", "conversion_version": "1.0.0"},
+    dataset={"official_partition": "train"},
+    counts={"included_examples": 1, "quarantined_empty_claims": 0, "prediction_ids_matched": 1},
+    final_verdict=metrics,
+    unavailable_metrics=unavailable,
+    to_json=lambda: "{\\"origin\\":\\"synthetic_test\\"}\\n",
+)
+render_averitec_result(result)
+"""
+    app = AppTest.from_string(script).run()
+    rendered = _rendered_text(app)
+    assert not app.exception
+    assert "classification-only" in rendered.lower()
+    assert "unavailable" in rendered.lower()
+    assert "not benchmark results" in rendered.lower()
+    assert len(downloads) == 1
+    assert downloads[0]["file_name"] == "ai-reality-check-averitec-classification-results.json"

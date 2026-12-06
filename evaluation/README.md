@@ -21,6 +21,69 @@ Schema validation does not mean a dataset has been collected or annotated. See
 [`docs/evaluation_protocol.md`](../docs/evaluation_protocol.md) and
 [`docs/annotation_guide.md`](../docs/annotation_guide.md).
 
+## AVeriTeC conversion and classification-only evaluation
+
+`evaluation.averitec.convert_averitec_dataset(train_path, dev_path,
+output_directory=...)` validates the local official train and development JSON
+files and writes a project-specific classification representation under the
+requested processed-data directory. It never edits its inputs and refuses to
+overwrite an existing output directory. The conversion writes `train.jsonl`,
+`validation.jsonl`, `quarantine.jsonl`, and `conversion_manifest.json`.
+
+The converted JSONL is intentionally not passed through the generic
+`EvaluationExample` loader: that schema requires `relevant_to_claim` and an NLI
+label for every evidence item, while AVeriTeC does not supply either annotation
+per answer. Question/answer data, answer type, all original fields, raw source
+URLs, cached URLs, and justifications are retained as source metadata. URL
+validation marks invalid values and never repairs or fetches them. No relevance,
+NLI, subclaim, or human annotation is inferred.
+
+The source label `Conflicting Evidence/Cherrypicking` is preserved verbatim and
+maps explicitly to `Conflicting Evidence`. The existing
+`Conflicting Evidence/Cherry-picking` spelling remains a supported alias. IDs
+are generated from the immutable official partition and one-based source row
+number, for example `averitec-train-000001`. The official train partition stays
+train; official dev is represented as project `validation` and retains
+`official_partition: dev`. No random split assignment or row shuffling occurs.
+
+Example local conversion (the source JSON files remain untouched):
+
+```python
+from evaluation.averitec import convert_averitec_dataset
+
+conversion = convert_averitec_dataset(
+    "data/raw/averitec/train.json",
+    "data/raw/averitec/dev.json",
+    output_directory="data/processed/averitec",
+)
+print(conversion.manifest_dict())
+```
+
+The empty-claim record is retained in `quarantine.jsonl` with its original row
+number and exclusion reason. Conversion provenance records SHA-256 hashes for
+both raw inputs, included/quarantined counts, URL audit counts, the conversion
+version, license/attribution, and the official split mapping. The version
+derived from local input hashes identifies the input pair; enter this exact
+`dataset_version` in the Evaluation form and prediction bundle. The actual
+dataset release version should be recorded separately when verified.
+
+The Evaluation page accepts both official JSON files for AVeriTeC. Select
+`train` or `validation` (the official `dev` partition) and provide a matching
+prediction bundle. AVeriTeC results contain final-verdict accuracy, per-class
+precision/recall/F1, macro F1, and a confusion matrix from the existing
+classification metric functions. Retrieval, NLI, insufficient-evidence, and
+subclaim-attribution groups are explicitly marked unavailable with reasons and
+no denominators. This is classification-only evaluation; the fully annotated
+AI-specific workflow continues through the general runner unchanged.
+
+AVeriTeC is licensed CC BY-NC 4.0. Preserve the dataset attribution and
+non-commercial restriction, verify the applicable terms before redistribution,
+and do not commit raw or converted benchmark data. Generated conversion files
+belong under `data/processed/`, which is excluded from Git. Input hashes and
+metric calculations are deterministic for unchanged inputs; conversion
+manifests and evaluation exports record their actual UTC timestamps, so separate
+runs are not promised to be byte-identical.
+
 ## Local evaluation runner
 
 `evaluation.predictions.load_prediction_bundle(path)` validates the versioned

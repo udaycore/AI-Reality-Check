@@ -56,6 +56,7 @@ AVERI_TEC_LABEL_MAP: dict[str, FinalVerdict] = {
     "Refuted": FinalVerdict.REFUTED,
     "Not Enough Evidence": FinalVerdict.NOT_ENOUGH_EVIDENCE,
     "Conflicting Evidence/Cherry-picking": FinalVerdict.CONFLICTING_EVIDENCE,
+    "Conflicting Evidence/Cherrypicking": FinalVerdict.CONFLICTING_EVIDENCE,
 }
 
 _SHA256_PATTERN = re.compile(r"^[a-fA-F0-9]{64}$")

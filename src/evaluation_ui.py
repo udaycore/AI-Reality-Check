@@ -8,6 +8,7 @@ from typing import Any
 
 import streamlit as st
 
+from evaluation.averitec import AVeriTeCDataError, AVeriTeCEvaluationResult, run_averitec_classification
 from evaluation.predictions import PredictionBundleError
 from evaluation.runner import (
     EvaluationRunError,
@@ -24,6 +25,7 @@ from evaluation.schema import (
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 _DATASET_EXTENSIONS = {".csv", ".jsonl", ".ndjson"}
+_AVERITEC_EXTENSIONS = {".json"}
 _PREDICTION_EXTENSIONS = {".json"}
 
 
@@ -122,6 +124,75 @@ def evaluate_uploaded_files(
         raise
     except OSError as exc:
         raise EvaluationUIError(f"Could not stage the uploaded evaluation files: {exc}") from exc
+
+
+def evaluate_averitec_uploaded_files(
+    train_upload: Any,
+    dev_upload: Any,
+    prediction_upload: Any,
+    *,
+    dataset_id: str,
+    version: str,
+    license: str,
+    citation: str,
+    source_url: str,
+    sha256: str | None,
+    split: EvaluationSplit | str,
+) -> AVeriTeCEvaluationResult:
+    """Stage the two official AVeriTeC files and score verdict classification only."""
+    train_suffix = _upload_descriptor(train_upload, "AVeriTeC train dataset", _AVERITEC_EXTENSIONS)
+    dev_suffix = _upload_descriptor(dev_upload, "AVeriTeC dev dataset", _AVERITEC_EXTENSIONS)
+    prediction_suffix = _upload_descriptor(
+        prediction_upload, "prediction bundle", _PREDICTION_EXTENSIONS
+    )
+    if train_suffix != ".json" or dev_suffix != ".json":
+        raise EvaluationUIError("AVeriTeC train and dev inputs must be JSON files.")
+    if Path(train_upload.name).name.casefold() != "train.json":
+        raise EvaluationUIError("The training partition upload must be named train.json.")
+    if Path(dev_upload.name).name.casefold() != "dev.json":
+        raise EvaluationUIError("The development partition upload must be named dev.json.")
+    try:
+        selected_split = EvaluationSplit(split)
+        manifest = DatasetManifest(
+            dataset_id=dataset_id.strip(),
+            family=DatasetFamily.AVERITEC,
+            version=version.strip(),
+            license=license.strip(),
+            citation=citation.strip(),
+            source_url=source_url.strip(),
+            sha256=sha256.strip() or None if isinstance(sha256, str) else None,
+        )
+        if selected_split not in {EvaluationSplit.TRAIN, EvaluationSplit.VALIDATION}:
+            raise EvaluationUIError("AVeriTeC supports its official train and dev/validation splits only.")
+    except (EvaluationSchemaError, TypeError, ValueError) as exc:
+        if isinstance(exc, EvaluationUIError):
+            raise
+        raise EvaluationUIError(f"Dataset manifest or selection is invalid: {exc}") from exc
+
+    # Check every reported size before reading any uploaded bytes.
+    train_bytes = _upload_contents(train_upload, "AVeriTeC train dataset")
+    dev_bytes = _upload_contents(dev_upload, "AVeriTeC dev dataset")
+    prediction_bytes = _upload_contents(prediction_upload, "prediction bundle")
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-reality-check-averitec-") as directory:
+            root = Path(directory)
+            train_path = root / f"train{train_suffix}"
+            dev_path = root / f"dev{dev_suffix}"
+            prediction_path = root / f"predictions{prediction_suffix}"
+            train_path.write_bytes(train_bytes)
+            dev_path.write_bytes(dev_bytes)
+            prediction_path.write_bytes(prediction_bytes)
+            return run_averitec_classification(
+                train_path,
+                dev_path,
+                manifest,
+                prediction_path,
+                split=selected_split,
+            )
+    except (AVeriTeCDataError, EvaluationRunError, PredictionBundleError):
+        raise
+    except OSError as exc:
+        raise EvaluationUIError(f"Could not stage the uploaded AVeriTeC files: {exc}") from exc
 
 
 def format_metric(metric: Any, *, digits: int = 3) -> str:
@@ -317,6 +388,46 @@ def render_evaluation_result(result: EvaluationRunResult) -> None:
     )
 
 
+def render_averitec_result(result: AVeriTeCEvaluationResult) -> None:
+    """Render AVeriTeC final-verdict classification with other metrics unavailable."""
+    st.subheader("AVeriTeC classification-only results")
+    st.info(
+        "AVeriTeC supplies claim verdicts and question/answer records, but no explicit "
+        "per-answer relevance or NLI labels. Only final-verdict classification is scored."
+    )
+    origin = result.run["evaluation_origin_declaration"]
+    st.caption(f"Prediction bundle origin declaration: {origin} (self-reported).")
+    if origin == "synthetic_test":
+        st.warning("Synthetic test data: these results are not benchmark results.")
+    elif origin == "benchmark_candidate":
+        st.warning("Benchmark origin is self-reported and has not been independently verified.")
+    st.write(
+        f"Official partition: **{result.dataset['official_partition']}** · "
+        f"Project split: **{result.run['split']}** · "
+        f"Conversion: **{result.run['conversion_version']}**"
+    )
+    st.write(
+        f"Included: {result.counts['included_examples']} · "
+        f"Quarantined empty claims: {result.counts['quarantined_empty_claims']} · "
+        f"Predictions matched: {result.counts['prediction_ids_matched']}"
+    )
+    with st.expander("Dataset provenance and exclusion counts"):
+        st.json({"counts": dict(result.counts), "dataset": dict(result.dataset), "run": dict(result.run)})
+    st.markdown("### Final verdict")
+    _render_classification("AVeriTeC verdict classification", result.final_verdict)
+    st.markdown("### Other metric groups")
+    for metric_name, metadata in result.unavailable_metrics.items():
+        st.markdown(f"**{metric_name.replace('_', ' ').title()}:** Unavailable")
+        st.caption(metadata["reason"])
+    st.download_button(
+        "Download machine-readable JSON",
+        data=result.to_json(),
+        file_name="ai-reality-check-averitec-classification-results.json",
+        mime="application/json",
+        key="averitec_evaluation_json_download",
+    )
+
+
 def render_evaluation_page() -> None:
     """Render a local upload workflow that never invokes verification models."""
     st.title("Evaluation")
@@ -327,22 +438,43 @@ def render_evaluation_page() -> None:
     st.caption("Each uploaded file is limited to 50 MiB. Dataset URLs are stored as provenance only; they are never fetched.")
 
     with st.form("evaluation_upload_form", clear_on_submit=False):
-        dataset_upload = st.file_uploader(
-            "Evaluation dataset (CSV, JSONL, or NDJSON)",
-            type=["csv", "jsonl", "ndjson"],
-            key="evaluation_dataset_upload",
-        )
+        family = st.selectbox("Dataset family", options=[item.value for item in DatasetFamily])
+        if family == DatasetFamily.AVERITEC.value:
+            st.caption("Upload both official AVeriTeC partitions. Dev is reported as validation; no rows are reassigned.")
+            train_upload = st.file_uploader("Official AVeriTeC train.json", type=["json"], key="averitec_train_upload")
+            dev_upload = st.file_uploader("Official AVeriTeC dev.json", type=["json"], key="averitec_dev_upload")
+            dataset_upload = None
+            split_options = [EvaluationSplit.TRAIN.value, EvaluationSplit.VALIDATION.value]
+        else:
+            dataset_upload = st.file_uploader(
+                "Evaluation dataset (CSV, JSONL, or NDJSON)",
+                type=["csv", "jsonl", "ndjson"],
+                key="evaluation_dataset_upload",
+            )
+            train_upload = dev_upload = None
+            split_options = [item.value for item in EvaluationSplit]
         prediction_upload = st.file_uploader(
             "Prediction bundle (JSON)", type=["json"], key="evaluation_prediction_upload"
         )
-        family = st.selectbox("Dataset family", options=[item.value for item in DatasetFamily])
-        split = st.selectbox("Evaluation split", options=[item.value for item in EvaluationSplit])
+        split = st.selectbox("Evaluation split", options=split_options)
         dataset_id = st.text_input("Dataset ID")
-        version = st.text_input("Dataset version")
+        version = st.text_input(
+            "Dataset version",
+            help=(
+                "For AVeriTeC, use dataset_version from data/processed/averitec/"
+                "conversion_manifest.json so prediction IDs are bound to these input hashes."
+            ),
+        )
         license_name = st.text_input("Dataset license")
         citation = st.text_input("Dataset citation")
         source_url = st.text_input("Dataset source URL (provenance only)")
-        sha256 = st.text_input("Expected dataset SHA-256 (optional)")
+        sha256 = st.text_input(
+            "Expected dataset SHA-256 (optional)",
+            help=(
+                "For AVeriTeC, this is the combined train/dev input hash from "
+                "conversion_manifest.json."
+            ),
+        )
         submitted = st.form_submit_button("Validate and evaluate", type="primary")
 
     if submitted:
@@ -350,18 +482,32 @@ def render_evaluation_page() -> None:
         st.session_state.pop("evaluation_alignment_error", None)
         st.session_state.pop("evaluation_error", None)
         try:
-            result = evaluate_uploaded_files(
-                dataset_upload,
-                prediction_upload,
-                dataset_id=dataset_id,
-                family=family,
-                version=version,
-                license=license_name,
-                citation=citation,
-                source_url=source_url,
-                sha256=sha256,
-                split=split,
-            )
+            if family == DatasetFamily.AVERITEC.value:
+                result = evaluate_averitec_uploaded_files(
+                    train_upload,
+                    dev_upload,
+                    prediction_upload,
+                    dataset_id=dataset_id,
+                    version=version,
+                    license=license_name,
+                    citation=citation,
+                    source_url=source_url,
+                    sha256=sha256,
+                    split=split,
+                )
+            else:
+                result = evaluate_uploaded_files(
+                    dataset_upload,
+                    prediction_upload,
+                    dataset_id=dataset_id,
+                    family=family,
+                    version=version,
+                    license=license_name,
+                    citation=citation,
+                    source_url=source_url,
+                    sha256=sha256,
+                    split=split,
+                )
             st.session_state["evaluation_result"] = result
         except PredictionAlignmentError as exc:
             st.session_state["evaluation_alignment_error"] = exc
@@ -377,5 +523,7 @@ def render_evaluation_page() -> None:
     if error_message:
         st.error(error_message)
     result = st.session_state.get("evaluation_result")
-    if isinstance(result, EvaluationRunResult):
+    if isinstance(result, AVeriTeCEvaluationResult):
+        render_averitec_result(result)
+    elif isinstance(result, EvaluationRunResult):
         render_evaluation_result(result)

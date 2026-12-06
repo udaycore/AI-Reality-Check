@@ -1,12 +1,12 @@
 # Milestone 3 evaluation protocol
 
-This protocol governs future evaluation runs. At Phase 1, schemas and guidance are being defined only. The repository currently has no labeled evaluation dataset; no model-performance metrics are available.
+This protocol governs evaluation runs. No model-performance metrics should be claimed before an actual, valid run on approved data and predictions.
 
 ## Evaluation arms and separation
 
 ### AVeriTeC benchmark
 
-Use the official AVeriTeC dataset as a broader fact-verification benchmark and report it separately from the AI-specific set. Preserve original claim, evidence, justification, metadata, split identity, provenance, and verbatim verdict label. The source label “Conflicting Evidence/Cherry-picking” maps to the project’s “Conflicting Evidence” label only in an explicit derived field; the source value must remain intact. Record the applicable CC BY-NC 4.0 license and dataset citation. Dataset sources describe 4,568 fact-check claims and four labels; the official paper and benchmark page are linked below. No dataset files have been downloaded or redistributed in this phase.
+Use the official AVeriTeC dataset as a broader fact-verification benchmark and report it separately from the AI-specific set. Preserve original claim, question/answer records, justifications, metadata, split identity, provenance, and verbatim verdict label. Both observed source spellings `Conflicting Evidence/Cherry-picking` and `Conflicting Evidence/Cherrypicking` map explicitly to `Conflicting Evidence`; retain each source value intact. Record the applicable CC BY-NC 4.0 license and dataset citation. The local adapter performs classification-only evaluation because AVeriTeC does not provide per-answer relevance or NLI labels. Retrieval, NLI, insufficient-evidence, and attribution results remain unavailable unless suitable annotations are separately supplied and validated. See the conversion and licensing instructions in [`evaluation/README.md`](../evaluation/README.md).
 
 ### AI-specific evaluation set
 
@@ -20,7 +20,7 @@ Before any download or copy, document where each dataset will be stored, who may
 
 Project-level gold labels are `Supported`, `Refuted`, `Not Enough Evidence`, and `Conflicting Evidence`. NLI pair labels remain `entailment`, `contradiction`, and `neutral`. Retrieval relevance is an independent annotation, not derived from NLI label. Per-subclaim verdicts and evidence IDs must be preserved so a passage assigned to one sub-claim cannot silently count as evidence for another.
 
-AVeriTeC’s source labels are retained verbatim and mapped through `evaluation.schema.AVERI_TEC_LABEL_MAP`. Do not rewrite source labels in place or merge the AVeriTeC metrics into AI-specific results.
+AVeriTeC’s source labels are retained verbatim and mapped through `evaluation.schema.AVERI_TEC_LABEL_MAP`. Do not rewrite source labels in place or merge AVeriTeC results into AI-specific results. The adapter maps official dev records to the project's `validation` enum without changing their membership and records the original partition as metadata. AI-specific split generation and leakage checks remain separate.
 
 ## Splits and leakage controls
 

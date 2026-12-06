@@ -66,6 +66,13 @@ The project Streamlit configuration at `.streamlit/config.toml` limits each
 uploaded file to 50 MiB. The Evaluation page also checks the 50 MiB limit before
 reading or staging uploaded contents.
 
+The Evaluation page supports the original AVeriTeC `train.json` and `dev.json`
+partitions as a classification-only workflow. It preserves train and dev
+membership (dev is shown as validation), quarantines empty claims, and marks
+retrieval/NLI-related metric groups unavailable because the dataset does not
+provide their required annotations. See [the AVeriTeC conversion and licensing
+notes](evaluation/README.md#averitec-conversion-and-classification-only-evaluation).
+
 By default, the app looks for `data/processed/evidence.jsonl`. You can set `AI_RC_EVIDENCE_FILE` to use another CSV or JSONL file. Each record must contain non-empty `text` and `source` fields. An optional `url` field and any additional fields are preserved as source metadata. For example, the JSONL record shape is:
 
 ```json

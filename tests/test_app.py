@@ -60,6 +60,18 @@ def test_evaluation_navigation_does_not_initialize_verification_engine(monkeypat
     assert "does not load models or run claim verification" in text
 
 
+def test_averitec_evaluation_navigation_explains_official_partitions_and_scope() -> None:
+    app = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    app.radio[0].set_value("Evaluation")
+    app.run()
+    text = rendered_text(app)
+
+    assert not app.exception
+    assert "Upload both official AVeriTeC partitions" in text
+    assert "dev is reported as validation" in text.lower()
+    assert "does not load models or run claim verification" in text
+
+
 def test_navigation_back_to_dashboard_restores_claim_ui_without_engine_init(monkeypatch) -> None:
     from src.verification_engine import ClaimVerificationEngine
 
