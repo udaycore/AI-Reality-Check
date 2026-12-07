@@ -86,6 +86,54 @@ runs are not promised to be byte-identical.
 
 ## Local evaluation runner
 
+### Verification-result adapter
+
+`evaluation.verification_adapter.adapt_verification_result()` converts one
+application `VerificationResult` into the version 1 `PredictionRecord`. The
+caller must supply the evaluation `example_id`; the adapter will not derive or
+invent one. Its verdict mapping is explicit:
+
+| Application verdict | Evaluation prediction |
+| --- | --- |
+| `Supported by retrieved evidence` | `Supported` |
+| `Contradicted by retrieved evidence` | `Refuted` |
+| `Insufficient evidence` | `Not Enough Evidence` |
+
+The application does not have a distinct conflicting-evidence verdict, so an
+inconclusive result is never converted to `Conflicting Evidence`. Unsupported
+or ambiguous application verdicts raise `VerificationAdapterError`, which
+retains the original application verdict for diagnosis. A directional result
+without retrieved evidence, inconsistent NLI labels, missing/duplicate
+evidence IDs, and unsupported NLI labels are rejected.
+
+Retrieved evidence IDs and the application pipeline's final NLI labels are
+preserved. `gold_pair_nli_predictions` stays empty because the application
+result contains no gold-pair annotations. Subclaim attribution is emitted only
+when the caller supplies an explicit mapping from application subclaim text to
+evaluation subclaim IDs. If that mapping is unavailable, a record can be
+inspected in memory with attribution marked unavailable, but the bundle builder
+refuses to serialize it alongside retrieved evidence: prediction format v1
+cannot distinguish unavailable attribution from an empty prediction list.
+This prevents the runner from treating missing attribution information as a
+measured zero. For a no-evidence result, no attribution pairs exist and the
+empty list is valid.
+
+`create_prediction_bundle_payload()` requires a validated `DatasetManifest`,
+split, origin declaration, and producer name. Optional model ID, revision, and
+seed remain `null` unless the caller actually knows them. The adapter has no
+timestamp or dataset hash to contribute; the existing evaluation runner
+records the dataset and prediction hashes and actual run timestamp. The
+original application verdicts and attribution availability are preserved in
+the bundle's existing producer configuration field. `synthetic_test` must be
+passed explicitly for synthetic integration predictions; the adapter never
+labels test data as a benchmark automatically. All origin declarations remain
+self-reported under the existing bundle contract.
+
+The adapter creates no gold labels, sources, model revisions, or dataset
+metadata, and it does not run inference or calculate metrics. Prediction bundle
+validation and evaluation remain the responsibility of the existing
+`load_prediction_bundle()` and `run_evaluation()` APIs.
+
 `evaluation.predictions.load_prediction_bundle(path)` validates the versioned
 JSON prediction format. `evaluation.runner.run_evaluation(dataset_path, manifest,
 predictions_path, *, split, metric_config=...)` loads and validates the local

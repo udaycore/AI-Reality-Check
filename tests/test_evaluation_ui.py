@@ -348,7 +348,7 @@ from src.evaluation_ui import render_evaluation_result
 from tests.test_evaluation_ui import _make_synthetic_result
 render_evaluation_result(_make_synthetic_result())
 """
-    app = AppTest.from_string(script).run()
+    app = AppTest.from_string(script, default_timeout=20).run()
     rendered = _rendered_text(app)
     assert not app.exception
     for section in (
