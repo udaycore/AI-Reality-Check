@@ -46,6 +46,9 @@ class EvidenceRetriever:
     def build(self, evidence: Sequence[Evidence]) -> None:
         if not evidence:
             raise EvidenceRetrievalError("No evidence records are available to index.")
+        evidence_ids = [str(record.evidence_id) for record in evidence]
+        if len(evidence_ids) != len(set(evidence_ids)):
+            raise EvidenceRetrievalError("Evidence IDs must be unique before indexing.")
         vectors = self.encoder.encode([record.text for record in evidence])
         if vectors.ndim != 2 or vectors.shape[0] != len(evidence) or vectors.shape[1] == 0:
             raise EvidenceRetrievalError("The embedding model returned an invalid evidence matrix.")

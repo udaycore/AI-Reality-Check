@@ -95,6 +95,21 @@ def test_retriever_rejects_empty_build_and_unbuilt_search() -> None:
         retriever.search("query")
 
 
+def test_retriever_rejects_duplicate_evidence_ids_before_encoding() -> None:
+    class NeverEncode:
+        def encode(self, _texts):
+            raise AssertionError("duplicate IDs must be checked before encoding")
+
+    retriever = EvidenceRetriever(NeverEncode())
+    records = [
+        Evidence(7, "first passage", "Test source"),
+        Evidence("7", "second passage", "Test source"),
+    ]
+
+    with pytest.raises(EvidenceRetrievalError, match="IDs must be unique"):
+        retriever.build(records)
+
+
 def test_retriever_rejects_invalid_query_and_top_k() -> None:
     retriever = EvidenceRetriever(MappingEncoder({"record": [1, 0], "query": [1, 0]}))
     retriever.build([evidence("record", "one")])

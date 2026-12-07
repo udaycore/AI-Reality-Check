@@ -20,9 +20,9 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
-@st.cache_resource(show_spinner=False)
-def get_verification_engine(settings: VerificationSettings):
-    """Cache one local corpus index and lazily loaded model adapters per configuration."""
+@st.cache_resource(show_spinner=False, max_entries=1)
+def get_verification_engine(settings: VerificationSettings, corpus_sha256: str):
+    """Cache one local corpus index and adapters by settings and corpus content."""
     from src.verification_engine import ClaimVerificationEngine
 
     return ClaimVerificationEngine.from_file(
@@ -81,7 +81,7 @@ def render_header() -> None:
 def render_claim_input() -> VerificationResult | None:
     """Render claim input and run the configured evidence pipeline when available."""
     from src.config import VerificationSettings
-    from src.data_loader import EvidenceDataError
+    from src.data_loader import EvidenceDataError, evidence_file_sha256
     from src.embeddings import ModelLoadError
     from src.evidence_retrieval import EvidenceRetrievalError
     from src.nli_classifier import NLIError
@@ -116,7 +116,8 @@ def render_claim_input() -> VerificationResult | None:
                     return None
                 with st.spinner("Retrieving and assessing sourced evidence…"):
                     settings = replace(settings, evidence_file=str(evidence_path.resolve()))
-                    engine = get_verification_engine(settings)
+                    corpus_sha256 = evidence_file_sha256(evidence_path)
+                    engine = get_verification_engine(settings, corpus_sha256)
                     return engine.verify(claim)
             except (EvidenceDataError, ModelLoadError, EvidenceRetrievalError, NLIError, ValueError) as exc:
                 LOGGER.exception("Claim verification failed; no verdict was produced.")

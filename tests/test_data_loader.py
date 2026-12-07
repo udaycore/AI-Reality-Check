@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import src.data_loader as evidence_loader
 from src.data_loader import EvidenceDataError, load_evidence
 
 
@@ -46,6 +47,18 @@ def test_load_csv_uses_row_id_when_id_is_absent(tmp_path) -> None:
     assert record.url == "https://example.org"
 
 
+def test_load_csv_preserves_escaped_quotes_in_quoted_fields(tmp_path) -> None:
+    evidence_file = tmp_path / "evidence.csv"
+    evidence_file.write_text(
+        'text,source\n"The model said ""hello"".",Research group\n',
+        encoding="utf-8",
+    )
+
+    [record] = load_evidence(evidence_file)
+
+    assert record.text == 'The model said "hello".'
+
+
 @pytest.mark.parametrize(
     "row, message",
     [
@@ -72,4 +85,150 @@ def test_load_evidence_reports_unsupported_format(tmp_path) -> None:
     evidence_file.write_text("text", encoding="utf-8")
 
     with pytest.raises(EvidenceDataError, match="Supported evidence formats"):
+        load_evidence(evidence_file)
+
+
+def test_malformed_jsonl_reports_physical_line_number(tmp_path) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text('\n{"text":"valid","source":"Source"}\n{broken json}\n', encoding="utf-8")
+
+    with pytest.raises(EvidenceDataError, match=r"line 3: invalid JSON"):
+        load_evidence(evidence_file)
+
+
+def test_load_csv_rejects_extra_field_with_row_number(tmp_path) -> None:
+    evidence_file = tmp_path / "evidence.csv"
+    evidence_file.write_text(
+        "text,source\nFirst passage,First source\nSecond passage,Second source,unexpected\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match=r"CSV row 2 has unexpected extra field"):
+        load_evidence(evidence_file)
+
+
+@pytest.mark.parametrize(
+    "csv_contents, expected_row",
+    [
+        ('text,source\n"invalid"junk,Source\n', 1),
+        ('text,source\n"unterminated,Source\n', 1),
+    ],
+)
+def test_load_csv_rejects_malformed_quotes_with_row_number(
+    tmp_path, csv_contents, expected_row
+) -> None:
+    evidence_file = tmp_path / "malformed.csv"
+    evidence_file.write_text(csv_contents, encoding="utf-8")
+
+    with pytest.raises(EvidenceDataError, match=rf"CSV row {expected_row} is malformed"):
+        load_evidence(evidence_file)
+
+
+def test_load_csv_missing_required_field_reports_row_number(tmp_path) -> None:
+    evidence_file = tmp_path / "missing-field.csv"
+    evidence_file.write_text(
+        "text,source\nValid passage,Source\n,Missing text\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match=r"Evidence row 2 must have non-empty text"):
+        load_evidence(evidence_file)
+
+
+@pytest.mark.parametrize("evidence_id", [None, "", " \t ", True, [], {}])
+def test_load_evidence_rejects_empty_or_invalid_explicit_ids(
+    tmp_path, evidence_id
+) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text(
+        json.dumps({"id": evidence_id, "text": "Text", "source": "Source"}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match="evidence ID"):
+        load_evidence(evidence_file)
+
+
+def test_load_evidence_rejects_duplicate_normalized_ids(tmp_path) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": 7, "text": "First", "source": "Source"}),
+                json.dumps({"evidence_id": "7", "text": "Second", "source": "Source"}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match=r"row 2 has duplicate evidence ID '7'"):
+        load_evidence(evidence_file)
+
+
+def test_load_evidence_rejects_oversize_file_before_parsing(tmp_path, monkeypatch) -> None:
+    assert evidence_loader.MAX_EVIDENCE_FILE_BYTES == 50 * 1024 * 1024
+    evidence_file = tmp_path / "too-large.jsonl"
+    with evidence_file.open("wb") as handle:
+        handle.truncate(evidence_loader.MAX_EVIDENCE_FILE_BYTES + 1)
+    monkeypatch.setattr(
+        evidence_loader,
+        "_iter_evidence_rows",
+        lambda *_args, **_kwargs: pytest.fail("oversized content must not be parsed"),
+    )
+
+    with pytest.raises(EvidenceDataError, match="50 MiB limit"):
+        load_evidence(evidence_file)
+
+
+def test_load_evidence_accepts_file_exactly_at_size_limit(tmp_path, monkeypatch) -> None:
+    row = json.dumps({"text": "Text", "source": "Source"})
+    limit = len(row.encode("utf-8")) + 9
+    monkeypatch.setattr(evidence_loader, "MAX_EVIDENCE_FILE_BYTES", limit)
+    evidence_file = tmp_path / "at-limit.jsonl"
+    evidence_file.write_bytes(row.encode("utf-8") + b" " * (limit - len(row)))
+
+    [record] = load_evidence(evidence_file)
+
+    assert evidence_file.stat().st_size == limit
+    assert record.text == "Text"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "",
+        "   ",
+        "https://publisher.example/report",
+        "http://publisher.example/report",
+    ],
+)
+def test_load_evidence_accepts_optional_or_valid_http_source_urls(tmp_path, url) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    row = {"text": "Text", "source": "Source", "url": url}
+    evidence_file.write_text(json.dumps(row), encoding="utf-8")
+
+    [record] = load_evidence(evidence_file)
+
+    assert record.url == (url.strip() or None if isinstance(url, str) else None)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "javascript:alert(1)",
+        "file:///tmp/source",
+        "https:///missing-host",
+        "https://bad host.example/page",
+        "https://publisher.example:invalid/page",
+    ],
+)
+def test_load_evidence_rejects_invalid_source_urls(tmp_path, url) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text(
+        json.dumps({"text": "Text", "source": "Source", "url": url}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match="invalid URL"):
         load_evidence(evidence_file)

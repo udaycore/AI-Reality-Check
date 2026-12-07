@@ -3,6 +3,8 @@
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from src.config import VerificationSettings
+from src.data_loader import EvidenceDataError, evidence_file_sha256, load_evidence
 from src.report_generator import is_safe_source_url
 from src.ui_logic import MAX_CLAIM_LENGTH
 
@@ -28,6 +30,97 @@ def rendered_text(app: AppTest) -> str:
     ):
         parts.extend(str(element.value) for element in getattr(app, element_type))
     return "\n".join(parts)
+
+
+@pytest.fixture
+def clear_cached_verification_engine():
+    from app import get_verification_engine
+
+    get_verification_engine.clear()
+    yield get_verification_engine
+    get_verification_engine.clear()
+
+
+def _verification_settings(evidence_path) -> VerificationSettings:
+    return VerificationSettings(
+        evidence_file=str(evidence_path.resolve()),
+        embedding_model="synthetic-embedding-model",
+        nli_model="synthetic-nli-model",
+    )
+
+
+def test_unchanged_corpus_content_reuses_cached_engine(
+    tmp_path, monkeypatch, clear_cached_verification_engine
+) -> None:
+    from src.verification_engine import ClaimVerificationEngine
+
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text('{"text":"First passage","source":"Source"}\n', encoding="utf-8")
+    settings = _verification_settings(evidence_file)
+    calls = []
+
+    def fake_from_file(_cls, path, **_kwargs):
+        calls.append(tuple(load_evidence(path)))
+        return object()
+
+    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
+    engine_one = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    engine_two = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+
+    assert engine_two is engine_one
+    assert len(calls) == 1
+
+
+def test_same_path_corpus_replacement_invalidates_cached_engine(
+    tmp_path, monkeypatch, clear_cached_verification_engine
+) -> None:
+    from src.verification_engine import ClaimVerificationEngine
+
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text('{"text":"First passage","source":"Source"}\n', encoding="utf-8")
+    settings = _verification_settings(evidence_file)
+    calls = []
+
+    def fake_from_file(_cls, path, **_kwargs):
+        records = load_evidence(path)
+        calls.append(records[0].text)
+        return object()
+
+    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
+    first_engine = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    evidence_file.write_text('{"text":"Replacement passage","source":"Source"}\n', encoding="utf-8")
+    replacement_engine = clear_cached_verification_engine(
+        settings, evidence_file_sha256(evidence_file)
+    )
+
+    assert replacement_engine is not first_engine
+    assert calls == ["First passage", "Replacement passage"]
+
+
+def test_malformed_same_path_replacement_raises_instead_of_reusing_old_engine(
+    tmp_path, monkeypatch, clear_cached_verification_engine
+) -> None:
+    from src.verification_engine import ClaimVerificationEngine
+
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text('{"text":"First passage","source":"Source"}\n', encoding="utf-8")
+    settings = _verification_settings(evidence_file)
+    calls = []
+
+    def fake_from_file(_cls, path, **_kwargs):
+        calls.append(path)
+        load_evidence(path)
+        return object()
+
+    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
+    first_engine = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    evidence_file.write_text('{malformed json}\n', encoding="utf-8")
+
+    with pytest.raises(EvidenceDataError, match="line 1: invalid JSON"):
+        clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+
+    assert len(calls) == 2
+    assert first_engine is not None
 
 
 def test_initial_dashboard_renders_with_transparent_placeholders() -> None:

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+MAX_EVIDENCE_FILE_BYTES = 50 * 1024 * 1024
+_HASH_CHUNK_BYTES = 1024 * 1024
 
 
 class EvidenceDataError(ValueError):
@@ -32,10 +37,40 @@ def _as_evidence(row: dict[str, Any], *, row_number: int) -> Evidence:
     if not isinstance(source, str) or not source.strip():
         raise EvidenceDataError(f"Evidence row {row_number} must have a non-empty source.")
 
-    evidence_id = row.get("id", row.get("evidence_id", f"row-{row_number}"))
+    if "id" in row:
+        raw_evidence_id = row["id"]
+    elif "evidence_id" in row:
+        raw_evidence_id = row["evidence_id"]
+    else:
+        raw_evidence_id = f"row-{row_number}"
+    if isinstance(raw_evidence_id, bool) or not isinstance(raw_evidence_id, (str, int)):
+        raise EvidenceDataError(f"Evidence row {row_number} has an invalid evidence ID.")
+    evidence_id = str(raw_evidence_id)
+    if not evidence_id.strip():
+        raise EvidenceDataError(f"Evidence row {row_number} must have a non-empty evidence ID.")
+
     url = row.get("url")
     if url is not None and not isinstance(url, str):
         raise EvidenceDataError(f"Evidence row {row_number} has an invalid URL value.")
+    normalized_url = url.strip() if isinstance(url, str) else ""
+    if normalized_url:
+        try:
+            parsed_url = urlparse(normalized_url)
+            hostname = parsed_url.hostname
+            # Accessing port validates its syntax and range when one is present.
+            parsed_url.port
+            if (
+                parsed_url.scheme.lower() not in {"http", "https"}
+                or not hostname
+                or any(char.isspace() for char in hostname)
+                or any(ord(char) < 32 for char in normalized_url)
+            ):
+                raise ValueError("URL must be an absolute HTTP or HTTPS URL with a valid host")
+        except ValueError as exc:
+            raise EvidenceDataError(
+                f"Evidence row {row_number} has an invalid URL; expected an absolute HTTP or "
+                "HTTPS URL with a valid host."
+            ) from exc
     metadata = {
         key: value
         for key, value in row.items()
@@ -43,34 +78,129 @@ def _as_evidence(row: dict[str, Any], *, row_number: int) -> Evidence:
         and value not in (None, "")
     }
     return Evidence(
-        evidence_id=str(evidence_id),
+        evidence_id=evidence_id,
         text=text.strip(),
         source=source.strip(),
-        url=url.strip() or None if isinstance(url, str) else None,
+        url=normalized_url or None,
         metadata=metadata,
     )
 
 
-def load_evidence(path: str | Path) -> list[Evidence]:
-    """Load evidence rows from CSV or JSONL with ``text`` and ``source`` fields."""
-    evidence_path = Path(path)
+def _check_file_size(evidence_path: Path) -> int:
     if not evidence_path.is_file():
         raise EvidenceDataError(f"Evidence file was not found: {evidence_path}")
-    suffix = evidence_path.suffix.lower()
     try:
-        if suffix == ".csv":
-            with evidence_path.open("r", encoding="utf-8-sig", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-        elif suffix in {".jsonl", ".ndjson"}:
-            with evidence_path.open("r", encoding="utf-8") as handle:
-                rows = [json.loads(line) for line in handle if line.strip()]
-        else:
-            raise EvidenceDataError("Supported evidence formats are .csv and .jsonl.")
-    except (OSError, UnicodeError, json.JSONDecodeError, csv.Error) as exc:
+        size = evidence_path.stat().st_size
+    except OSError as exc:
+        raise EvidenceDataError(f"Could not inspect evidence file {evidence_path}: {exc}") from exc
+    if size > MAX_EVIDENCE_FILE_BYTES:
+        raise EvidenceDataError(
+            f"Evidence file exceeds the 50 MiB limit ({size} bytes): {evidence_path}"
+        )
+    return size
+
+
+def evidence_file_sha256(path: str | Path) -> str:
+    """Return a size-bounded SHA-256 fingerprint without buffering the full file."""
+    evidence_path = Path(path)
+    _check_file_size(evidence_path)
+    digest = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with evidence_path.open("rb") as handle:
+            while chunk := handle.read(_HASH_CHUNK_BYTES):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_EVIDENCE_FILE_BYTES:
+                    raise EvidenceDataError(
+                        f"Evidence file exceeds the 50 MiB limit: {evidence_path}"
+                    )
+                digest.update(chunk)
+    except EvidenceDataError:
+        raise
+    except OSError as exc:
+        raise EvidenceDataError(f"Could not read evidence file {evidence_path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def _iter_evidence_rows(evidence_path: Path):
+    suffix = evidence_path.suffix.lower()
+    if suffix == ".csv":
+        with evidence_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            try:
+                reader = csv.DictReader(handle, strict=True)
+                if reader.fieldnames is None:
+                    raise EvidenceDataError(f"{evidence_path.name}: CSV header row is missing.")
+            except csv.Error as exc:
+                raise EvidenceDataError(
+                    f"{evidence_path.name}: CSV row {reader.line_num} is malformed: {exc}"
+                ) from exc
+
+            row_number = 0
+            while True:
+                try:
+                    row = next(reader)
+                except StopIteration:
+                    break
+                except csv.Error as exc:
+                    raise EvidenceDataError(
+                        f"{evidence_path.name}: CSV row {row_number + 1} is malformed: {exc}"
+                    ) from exc
+                row_number += 1
+                if None in row:
+                    raise EvidenceDataError(
+                        f"{evidence_path.name}: CSV row {row_number} has unexpected "
+                        "extra field(s) beyond the header columns."
+                    )
+                yield row, row_number
+        return
+
+    if suffix in {".jsonl", ".ndjson"}:
+        with evidence_path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise EvidenceDataError(
+                        f"{evidence_path.name}: line {line_number}: invalid JSON: {exc.msg}."
+                    ) from exc
+                if not isinstance(row, dict):
+                    raise EvidenceDataError(
+                        f"{evidence_path.name}: line {line_number}: each evidence record must "
+                        "be a JSON object."
+                    )
+                yield row, line_number
+        return
+
+    raise EvidenceDataError("Supported evidence formats are .csv, .jsonl, and .ndjson.")
+
+
+def load_evidence(path: str | Path) -> list[Evidence]:
+    """Stream and validate a bounded CSV or JSONL corpus into evidence records."""
+    evidence_path = Path(path)
+    _check_file_size(evidence_path)
+    records: list[Evidence] = []
+    seen_ids: set[str] = set()
+    try:
+        for row, row_number in _iter_evidence_rows(evidence_path):
+            if not isinstance(row, dict):
+                raise EvidenceDataError(
+                    f"Evidence row {row_number} must be a CSV row or JSON object."
+                )
+            record = _as_evidence(row, row_number=row_number)
+            if record.evidence_id in seen_ids:
+                raise EvidenceDataError(
+                    f"Evidence row {row_number} has duplicate evidence ID "
+                    f"{record.evidence_id!r}."
+                )
+            seen_ids.add(record.evidence_id)
+            records.append(record)
+    except EvidenceDataError:
+        raise
+    except (OSError, UnicodeError, csv.Error) as exc:
         raise EvidenceDataError(f"Could not read evidence file {evidence_path}: {exc}") from exc
 
-    if not rows:
+    if not records:
         raise EvidenceDataError(f"Evidence file contains no records: {evidence_path}")
-    if any(not isinstance(row, dict) for row in rows):
-        raise EvidenceDataError("Each evidence record must be a JSON object or CSV row.")
-    return [_as_evidence(row, row_number=index) for index, row in enumerate(rows, start=1)]
+    return records
