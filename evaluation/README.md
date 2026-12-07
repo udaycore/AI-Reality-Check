@@ -3,7 +3,13 @@
 This package validates local evaluation datasets, checks split leakage, computes
 the documented metrics, and orchestrates scoring of caller-supplied predictions.
 It does not download datasets, create model predictions, load models, or run
-inference. No benchmark dataset is included in this repository.
+inference. No benchmark dataset is committed to the repository; local ignored
+dataset files may be present in a working copy.
+
+Data collection, licensing, storage, retention, attribution, and commercial-use
+requirements are governed by [`docs/data_governance.md`](../docs/data_governance.md).
+AI-specific collection is not approved until its governance decisions and
+Source Eligibility Checklist are complete.
 
 ## Dataset families
 
@@ -83,6 +89,13 @@ belong under `data/processed/`, which is excluded from Git. Input hashes and
 metric calculations are deterministic for unchanged inputs; conversion
 manifests and evaluation exports record their actual UTC timestamps, so separate
 runs are not promised to be byte-identical.
+
+The recorded dataset license does not automatically grant rights to third-party
+source passages in the records. Review the source material and intended use
+separately. AVeriTeC remains isolated from the commercially compatible
+AI-specific collection; do not use it commercially without separately verified
+permission. The project governance policy records storage, synchronization, and
+retention decisions as pending until explicitly approved.
 
 ## Local evaluation runner
 

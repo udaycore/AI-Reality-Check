@@ -2,6 +2,12 @@
 
 This guide specifies how the planned AI-specific pilot should be labeled. It does not contain claims, evidence, labels, or evaluation results. Annotators must use traceable primary sources such as research papers, official documentation, and technical reports. Never create a claim, passage, citation, or label to fill a quota.
 
+AI-specific collection is currently gated. Before accepting a dataset or source,
+complete the [data governance policy and Source Eligibility Checklist](data_governance.md#source-eligibility-checklist).
+Do not begin collection while source permissions, storage/access, synchronization,
+or retention decisions are pending. A dataset-level license does not establish
+permission to reproduce third-party source passages.
+
 ## Scope and unit of annotation
 
 The target language is English. In-scope topics are generative AI, large language models, AI capabilities, AI benchmark/performance claims, AI safety/limitations, and AI research findings. Each record starts with one checkable claim. If the claim contains multiple independently verifiable statements, identify sub-claims and label/evaluate each one separately before assigning the overall verdict.

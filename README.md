@@ -2,7 +2,9 @@
 
 AI Reality Check is an evidence-based application for examining claims about artificial intelligence. It retrieves passages from a user-supplied local evidence collection, classifies their relationship to the claim, and displays a cautious result with source attribution.
 
-The application code includes the verification pipeline, but it requires a sourced evidence file and open-source model weights before it can analyze claims. This project does not bundle a dataset or model weights.
+The application code includes the verification pipeline, but it requires a sourced evidence file and open-source model weights before it can analyze claims. The repository does not distribute datasets or model weights; local ignored data may be present in a working copy.
+
+Evaluation data collection is subject to the [data governance policy](docs/data_governance.md) and its [Source Eligibility Checklist](docs/data_governance.md#source-eligibility-checklist). AI-specific collection is gated until source permissions, storage/access, synchronization, and retention decisions are documented.
 
 ## Principles
 

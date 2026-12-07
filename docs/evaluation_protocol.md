@@ -2,6 +2,11 @@
 
 This protocol governs evaluation runs. No model-performance metrics should be claimed before an actual, valid run on approved data and predictions.
 
+Dataset collection is gated by the project [data governance policy](data_governance.md)
+and its [Source Eligibility Checklist](data_governance.md#source-eligibility-checklist).
+The storage, access, synchronization, and retention decisions identified there
+remain pending; do not begin AI-specific data collection until they are resolved.
+
 ## Evaluation arms and separation
 
 ### AVeriTeC benchmark
@@ -14,7 +19,7 @@ Create a separately versioned English-language set covering generative AI, large
 
 ### Storage and license gate
 
-Before any download or copy, document where each dataset will be stored, who may access it, whether derived evidence passages may be redistributed, and how license/copyright restrictions will be honored. Keep the benchmark and AI-specific records separately identified. This phase does not select a storage location, fetch data, or commit dataset records. The AVeriTeC paper states the dataset and baseline are released under CC BY-NC 4.0 and also discusses copyright responsibility for dataset contents; verify the applicable official license and current terms again before acquisition.
+Before any download, copy, or annotation, complete the project's data governance gate and Source Eligibility Checklist. Keep AVeriTeC and AI-specific records separately identified. The recorded AVeriTeC license does not by itself resolve rights in third-party source passages; review the release terms and underlying source permissions for the intended storage and use. Do not collect AI-specific records while storage, access, synchronization, retention, or source permissions remain pending.
 
 ## Label model
 
