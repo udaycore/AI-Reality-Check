@@ -19,6 +19,7 @@ from evaluation.runner import (
 from evaluation.schema import (
     DatasetFamily,
     DatasetManifest,
+    EligibilityStatus,
     EvaluationSchemaError,
     EvaluationSplit,
 )
@@ -81,6 +82,7 @@ def evaluate_uploaded_files(
     source_url: str,
     sha256: str | None,
     split: EvaluationSplit | str,
+    eligibility_status: EligibilityStatus | str | None = None,
 ) -> EvaluationRunResult:
     """Validate, temporarily stage, and run uploaded inputs with guaranteed cleanup."""
     # Inspect both reported sizes first. No uploaded bytes are read or staged until
@@ -100,6 +102,11 @@ def evaluate_uploaded_files(
             citation=citation.strip(),
             source_url=source_url.strip(),
             sha256=sha256.strip() or None if isinstance(sha256, str) else None,
+            eligibility_status=(
+                EligibilityStatus.PENDING
+                if eligibility_status is None and dataset_family == DatasetFamily.AI_SPECIFIC
+                else eligibility_status
+            ),
         )
     except (EvaluationSchemaError, TypeError, ValueError) as exc:
         raise EvaluationUIError(f"Dataset manifest or selection is invalid: {exc}") from exc
@@ -269,6 +276,13 @@ def render_evaluation_result(result: EvaluationRunResult) -> None:
         f"Version: **{result.dataset['version']}** · "
         f"Split: **{result.run['split']}**"
     )
+    if result.dataset.get("family") == DatasetFamily.AI_SPECIFIC.value:
+        status = result.dataset.get("eligibility_status") or "pending"
+        if result.dataset.get("eligibility_status_is_user_attested"):
+            st.caption(f"Eligibility status: {status} (user-attested; not independently verified).")
+        else:
+            st.caption(f"Eligibility status: {status}; synthetic test path is not an approval.")
+
     expected_predictions = result.counts["selected_split_examples"]
     matched_predictions = result.counts["prediction_records"]
     prediction_coverage = (
@@ -468,6 +482,18 @@ def render_evaluation_page() -> None:
         license_name = st.text_input("Dataset license")
         citation = st.text_input("Dataset citation")
         source_url = st.text_input("Dataset source URL (provenance only)")
+        eligibility_status = None
+        if family == DatasetFamily.AI_SPECIFIC.value:
+            eligibility_status = st.selectbox(
+                "AI-specific dataset eligibility",
+                options=[item.value for item in EligibilityStatus],
+                index=0,
+                help=(
+                    "User-reviewed status from the governance checklist. Approval is self-attested; "
+                    "the application does not independently verify permissions. Each source in the "
+                    "dataset must also declare eligibility_status='approved'."
+                ),
+            )
         sha256 = st.text_input(
             "Expected dataset SHA-256 (optional)",
             help=(
@@ -494,6 +520,7 @@ def render_evaluation_page() -> None:
                     source_url=source_url,
                     sha256=sha256,
                     split=split,
+                    eligibility_status=eligibility_status,
                 )
             else:
                 result = evaluate_uploaded_files(

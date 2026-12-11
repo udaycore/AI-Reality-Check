@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from evaluation.schema import (
+    AnnotationAdjudication,
     AnnotationJudgment,
     DatasetManifest,
     EvaluationExample,
     EvaluationSchemaError,
+    EvidenceJudgment,
     EvidenceSource,
     GoldEvidence,
     SubclaimAnnotation,
@@ -40,9 +42,10 @@ _OPTIONAL_FIELDS = {
     "original_label",
     "adjudicator_id",
     "adjudication_justification",
+    "adjudication",
 }
 _SCHEMA_FIELDS = _REQUIRED_FIELDS | _OPTIONAL_FIELDS
-_NESTED_FIELDS = {"sources", "evidence", "subclaims", "annotations"}
+_NESTED_FIELDS = {"sources", "evidence", "subclaims", "annotations", "adjudication"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +71,10 @@ def _parse_csv_nested_fields(row: dict[str, Any], context: str) -> dict[str, Any
         if raw_value is None or raw_value == "":
             if field_name in {"sources", "evidence"}:
                 raise EvaluationDataError(f"{context}: required field {field_name!r} is empty.")
-            parsed[field_name] = []
+            if field_name == "adjudication":
+                parsed[field_name] = None
+            else:
+                parsed[field_name] = []
             continue
         if not isinstance(raw_value, str):
             continue
@@ -136,17 +142,52 @@ def _to_example(record: dict[str, Any], context: str) -> tuple[EvaluationExample
         annotations = []
         for item in _require_list(record.get("annotations", []), "annotations", context):
             values = dict(item)
-            values["evidence_ids"] = tuple(values.get("evidence_ids", ()))
-            values["subclaim_evidence"] = tuple(
-                tuple(pair) for pair in values.get("subclaim_evidence", ())
-            )
+            for field_name in ("evidence_ids", "subclaim_evidence"):
+                if values.get(field_name) is not None:
+                    values[field_name] = tuple(
+                        tuple(value) if isinstance(value, list) else value
+                        for value in values[field_name]
+                    )
+            if values.get("evidence_judgments") is not None:
+                values["evidence_judgments"] = tuple(
+                    EvidenceJudgment(**judgment)
+                    for judgment in _require_list(
+                        values["evidence_judgments"],
+                        "annotations.evidence_judgments",
+                        context,
+                    )
+                )
             annotations.append(AnnotationJudgment(**values))
+
+        raw_adjudication = record.get("adjudication")
+        adjudication = None
+        if raw_adjudication is not None:
+            if not isinstance(raw_adjudication, dict):
+                raise EvaluationDataError(f"{context}: field 'adjudication' must be a JSON object or null.")
+            values = dict(raw_adjudication)
+            for field_name in ("evidence_ids", "subclaim_evidence"):
+                if values.get(field_name) is not None:
+                    values[field_name] = tuple(
+                        tuple(value) if isinstance(value, list) else value
+                        for value in values[field_name]
+                    )
+            if values.get("evidence_judgments") is not None:
+                values["evidence_judgments"] = tuple(
+                    EvidenceJudgment(**judgment)
+                    for judgment in _require_list(
+                        values["evidence_judgments"],
+                        "adjudication.evidence_judgments",
+                        context,
+                    )
+                )
+            adjudication = AnnotationAdjudication(**values)
 
         example_values = {key: record[key] for key in _SCHEMA_FIELDS if key in record}
         example_values["sources"] = tuple(sources)
         example_values["evidence"] = tuple(evidence)
         example_values["subclaims"] = tuple(subclaims)
         example_values["annotations"] = tuple(annotations)
+        example_values["adjudication"] = adjudication
         example = EvaluationExample(**example_values)
     except EvaluationDataError:
         raise

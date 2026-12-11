@@ -38,10 +38,12 @@ from evaluation.predictions import (
 from evaluation.schema import (
     DatasetFamily,
     DatasetManifest,
+    EligibilityStatus,
     EvaluationExample,
     EvaluationSplit,
     FinalVerdict,
     NliLabel,
+    require_disagreement_adjudication,
 )
 from evaluation.splits import SplitValidationError, validate_split_leakage
 
@@ -282,13 +284,120 @@ def _producer_metadata(bundle: PredictionBundle) -> dict[str, Any]:
     }
 
 
-def run_evaluation(
+def _has_synthetic_origin(value: Any) -> bool:
+    """Recognize explicit synthetic-origin metadata without trusting its value."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if (
+                isinstance(key, str)
+                and key.casefold() in {"origin", "origin_declaration", "dataset_origin", "fixture_origin"}
+                and item == "synthetic_test"
+            ):
+                return True
+            if _has_synthetic_origin(item):
+                return True
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            if (
+                isinstance(item, (tuple, list))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and item[0].casefold() in {"origin", "origin_declaration", "dataset_origin", "fixture_origin"}
+                and item[1] == "synthetic_test"
+            ):
+                return True
+            if _has_synthetic_origin(item):
+                return True
+    return False
+
+
+def _validate_ai_specific_scoring_readiness(
+    manifest: DatasetManifest,
+    examples: tuple[EvaluationExample, ...],
+    *,
+    allow_synthetic_test_fixture: bool = False,
+) -> None:
+    """Fail closed unless an AI dataset and its labels are ready to score.
+
+    Synthetic fixtures can bypass governance only through the isolated
+    ``evaluation.testing`` API. An uploaded origin declaration is never passed
+    here as authorization.
+    """
+    if not allow_synthetic_test_fixture:
+        if manifest.eligibility_status != EligibilityStatus.APPROVED:
+            status = manifest.eligibility_status.value if manifest.eligibility_status else "missing"
+            raise EvaluationRunError(
+                "AI-specific scoring requires dataset eligibility_status='approved'; "
+                f"the manifest status is {status!r}. Approval is user-attested, not independently verified."
+            )
+        unapproved_sources = sorted({
+            source.source_id
+            for example in examples
+            for source in example.sources
+            if source.eligibility_status != EligibilityStatus.APPROVED
+        })
+        if unapproved_sources:
+            raise EvaluationRunError(
+                "AI-specific scoring requires approved eligibility for every source; "
+                "pending or rejected source IDs: " + ", ".join(unapproved_sources) + "."
+            )
+
+    incomplete: list[str] = []
+    for example in examples:
+        if example.verdict is None:
+            incomplete.append(f"{example.example_id}: final verdict missing")
+        for evidence in example.evidence:
+            if evidence.relevant_to_claim is None or evidence.nli_label is None:
+                incomplete.append(
+                    f"{example.example_id}/{evidence.evidence_id}: relevance/NLI missing"
+                )
+        if allow_synthetic_test_fixture:
+            continue
+        if len(example.annotations) != 2:
+            incomplete.append(f"{example.example_id}: two independent annotations required")
+        try:
+            require_disagreement_adjudication(example)
+        except ValueError as exc:
+            incomplete.append(f"{example.example_id}: {exc}")
+        for annotation in example.annotations:
+            if annotation.verdict is None:
+                incomplete.append(f"{example.example_id}/{annotation.annotator_id}: verdict missing")
+            if annotation.evidence_ids is None:
+                incomplete.append(f"{example.example_id}/{annotation.annotator_id}: evidence selection missing")
+            if annotation.subclaim_evidence is None:
+                incomplete.append(f"{example.example_id}/{annotation.annotator_id}: subclaim assignments missing")
+            judgments = {
+                (item.evidence_id, item.subclaim_id): item
+                for item in annotation.evidence_judgments or ()
+            }
+            targets = tuple(subclaim.subclaim_id for subclaim in example.subclaims)
+            required_pairs = {
+                (item.evidence_id, target)
+                for item in example.evidence
+                for target in (targets if targets else (None,))
+            }
+            for key in required_pairs:
+                item = judgments.get(key)
+                if item is None or item.relevant_to_claim is None or item.nli_label is None:
+                    incomplete.append(
+                        f"{example.example_id}/{annotation.annotator_id}: relevance/NLI missing for {key}"
+                    )
+    if incomplete:
+        preview = "; ".join(incomplete[:8])
+        suffix = " ..." if len(incomplete) > 8 else ""
+        raise EvaluationRunError(
+            "AI-specific dataset is approved but not complete for scoring: " + preview + suffix
+        )
+
+
+def _run_evaluation_impl(
     dataset_path: str | Path,
     manifest: DatasetManifest,
     predictions_path: str | Path,
     *,
     split: EvaluationSplit | str,
     metric_config: MetricConfig = MetricConfig(),
+    _allow_synthetic_test_fixture: bool = False,
 ) -> EvaluationRunResult:
     """Score a prediction bundle on one explicit split of a validated local dataset.
 
@@ -315,6 +424,23 @@ def run_evaluation(
             f"expected {manifest.sha256}, computed {dataset_digest}."
         )
     loaded = load_evaluation_dataset(dataset_file, manifest)
+    synthetic_examples = [
+        example.example_id
+        for example in loaded.examples
+        if _has_synthetic_origin(loaded.metadata_for(example.example_id))
+        or any(_has_synthetic_origin(source.metadata) for source in example.sources)
+    ]
+    if _allow_synthetic_test_fixture:
+        if len(synthetic_examples) != len(loaded.examples):
+            raise EvaluationRunError(
+                "The isolated test-only path requires every dataset record to carry an "
+                "explicit synthetic_test origin marker."
+            )
+    elif synthetic_examples:
+        raise EvaluationRunError(
+            "Production evaluation rejects records or sources explicitly marked "
+            "origin='synthetic_test': " + ", ".join(synthetic_examples[:8]) + "."
+        )
     if manifest.family == DatasetFamily.AI_SPECIFIC:
         try:
             validate_split_leakage(loaded.examples)
@@ -324,6 +450,16 @@ def run_evaluation(
             ) from exc
 
     bundle = load_prediction_bundle(prediction_file)
+    if bundle.origin_declaration == "synthetic_test":
+        if not _allow_synthetic_test_fixture:
+            raise EvaluationRunError(
+                "Synthetic-origin prediction bundles are restricted to the isolated "
+                "test-only evaluation path and cannot be scored by production evaluation."
+            )
+    elif _allow_synthetic_test_fixture:
+        raise EvaluationRunError(
+            "The test-only evaluation path accepts only bundles declared synthetic_test."
+        )
     identity_mismatches = []
     if bundle.dataset_id != manifest.dataset_id:
         identity_mismatches.append(
@@ -346,6 +482,13 @@ def run_evaluation(
             "Prediction bundle does not match the requested dataset/run: "
             + "; ".join(identity_mismatches)
             + "."
+        )
+
+    if manifest.family == DatasetFamily.AI_SPECIFIC:
+        _validate_ai_specific_scoring_readiness(
+            manifest,
+            loaded.examples,
+            allow_synthetic_test_fixture=_allow_synthetic_test_fixture,
         )
 
     selected_examples = tuple(
@@ -484,6 +627,18 @@ def run_evaluation(
         "source_url": manifest.source_url,
         "sha256_declared": manifest.sha256,
         "sha256_computed": dataset_digest,
+        "eligibility_status": (
+            manifest.eligibility_status.value if manifest.eligibility_status is not None else None
+        ),
+        "eligibility_status_is_user_attested": (
+            manifest.family == DatasetFamily.AI_SPECIFIC
+            and bundle.origin_declaration != "synthetic_test"
+        ),
+        "eligibility_status_note": (
+            "User-provided status; not independent verification of legal permissions."
+            if manifest.family == DatasetFamily.AI_SPECIFIC
+            else None
+        ),
         "filename": dataset_file.name,
         "split_validation": (
             "ai_specific_cross_split_check_passed"
@@ -523,6 +678,24 @@ def run_evaluation(
         retrieved_nli=retrieved_nli_result,
         insufficient_evidence=insufficient_result,
         evidence_attribution=attribution_result,
+    )
+
+
+def run_evaluation(
+    dataset_path: str | Path,
+    manifest: DatasetManifest,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+    metric_config: MetricConfig = MetricConfig(),
+) -> EvaluationRunResult:
+    """Run production evaluation; uploaded origin metadata is never authorization."""
+    return _run_evaluation_impl(
+        dataset_path,
+        manifest,
+        predictions_path,
+        split=split,
+        metric_config=metric_config,
     )
 
 

@@ -70,23 +70,32 @@ replace original source URLs in a way that obscures their provenance.
 
 ## Storage, access, synchronization, and backups
 
-The approved storage location, access list, cloud synchronization status, and
-backup arrangement are **pending decisions**. The project workspace is located
-under a OneDrive directory; whether its contents synchronize depends on the
-user's account and client settings and has not been established by this policy.
-Until an appropriate location and access arrangement are approved, do not begin
-AI-specific collection or copy additional source passages into the workspace.
+The approved location for private AI-specific source material, annotations,
+and evaluation data is `C:\AI_Reality_Check_Private_Data`. The OneDrive project
+workspace is for code and documentation only; do not put private AI-specific
+data there. This policy records the intended location but does not verify that
+the directory exists, that its ACL has been configured, or that OneDrive
+synchronization settings have been inspected.
 
-Before collection begins, document:
+Access is restricted by policy to the user's Windows account and essential
+system administrators. Actual Windows account membership and filesystem ACLs
+remain **pending operational verification**. Cloud backups are not approved.
+Backups must use a separately protected local or external drive. The specific
+drive, protection controls, and backup/restore procedure remain **pending
+operational verification**; do not assume a backup exists.
 
-- The approved storage location and whether it is local, cloud-synchronized, or
-  shared.
-- Who may access raw sources, derived passages, annotations, and evaluation
-  outputs, and how access is controlled.
-- Whether synchronization or third-party backup is enabled and whether those
-  services are permitted for each source.
-- How backups are protected, reviewed, and included in retention and deletion
-  handling.
+These approved decisions do not open the collection gate. Do not begin
+AI-specific collection or copy source passages until the location and access
+controls have been checked and unresolved permission, synchronization, and
+retention handling has been addressed. OneDrive synchronization status is
+pending verification, and private data must remain outside the OneDrive
+workspace regardless.
+
+Before collection begins, verify and document that the private-data directory
+exists outside OneDrive, its ACL matches the approved access scope, OneDrive
+contains only code/documentation, a separately protected local/external backup
+drive and its restore/deletion procedure are identified, and no cloud backup
+is enabled for private data.
 
 Do not assume that a local path, private repository, `.gitignore`, or an
 untracked ZIP archive is an access-control mechanism. Review archives before
@@ -117,16 +126,26 @@ permission.
 ## Annotation quality and independent judgments
 
 Follow [`annotation_guide.md`](annotation_guide.md). Each AI-specific example
-must receive two independent judgments made without seeing the other
-annotator's labels or model output. Preserve both judgments, evidence IDs,
-subclaim assignments, and rationales. A third, independent adjudicator resolves
-disagreements without overwriting the original judgments.
+should receive two independent judgments made without seeing the other
+annotator's labels or model output. Preserve each verdict, evidence selection,
+per-evidence relevance and NLI judgment, subclaim/evidence assignment, and
+rationale separately. Missing values stay explicitly missing; they are not
+converted into negative labels or empty successful judgments. A third,
+independent adjudicator resolves every defined disagreement in verdict,
+evidence selection, relevance, NLI, or subclaim assignment without overwriting
+either original annotation. The project owner is the final authority for
+source and dataset eligibility approval; a stored `approved` state records that
+user decision and is not independent legal verification.
 
-Record sample size, class counts, raw agreement, Cohen's kappa, and how missing
-or undefined agreement cases were handled. These are requirements for future
-collection and reporting, not claims that such checks have already been
-performed. Schema-valid annotator IDs do not by themselves prove independent
-annotation or reviewer qualifications.
+For four-class overall verdicts, report paired sample size, class counts by
+annotator, raw agreement, and Cohen's kappa. Report evidence selection,
+relevance, NLI, and subclaim-assignment comparison counts and disagreement
+rates separately. Missing annotations/judgments are counted and excluded from
+paired comparisons. If kappa is undefined, include the reason (for example,
+there are no paired labels or expected agreement is 1.0). These are reporting
+requirements, not claims that checks have already been performed. Schema-valid
+annotator IDs do not by themselves prove independence or reviewer
+qualifications.
 
 Synthetic test fixtures must remain clearly labeled `synthetic_test` and must
 not be represented as human annotations, sourced claims, benchmark data, or
@@ -134,13 +153,14 @@ evaluation results.
 
 ## Retention and deletion
 
-The retention period, deletion triggers, responsible owner, and backup deletion
-procedure are **pending decisions**. Set them before collection. The decision
-must cover raw source files, copied passages, converted datasets, annotations,
-temporary uploads, exports, local/cloud backups, and archives. Define how to
-respond to a license change, takedown request, permission withdrawal, or
-discovered rights issue. Do not claim data has been deleted until applicable
-copies and backups have been handled and verified.
+The approved retention period is 12 months after project completion. Delete
+earlier when data is no longer needed or when permission is withdrawn. The
+operational definition of project completion, deletion owner/checklist, and
+verification of removal from the separately protected local/external backup
+remain **pending**. Cloud backup is not approved. Before collection, document
+how raw sources, copied passages, converted records, annotations, temporary
+uploads, exports, and local/external backups will be removed. Do not claim
+deletion until applicable copies and backups have been handled and verified.
 
 ## Git and distribution safeguards
 
@@ -169,6 +189,25 @@ a commercial product based only on its presence in this project.
 
 ## Source Eligibility Checklist
 
+### Eligibility states
+
+- `pending`: default for a missing status, incomplete checklist, or unresolved
+  permission/control question. Pending material is not eligible for
+  AI-specific production scoring.
+- `approved`: the project owner has completed the checklist and explicitly
+  approved the dataset or individual source for the stated project handling.
+  This records the user's decision; it does not independently establish legal
+  permission.
+- `rejected`: the project owner has determined that the source/dataset is not
+  eligible. Rejected material must not enter AI-specific production scoring.
+
+Unknown values are invalid and fail closed. A status hidden in unrelated
+metadata does not replace the explicit dataset manifest or source field. For
+non-synthetic AI-specific runs, the runner checks the full dataset's
+manifest and source states before scoring. Synthetic fixtures remain marked
+`synthetic_test`, are for tests, and do not receive invented eligibility
+approvals.
+
 Complete one checklist for each dataset and each distinct source whose text or
 other protected material will be retained. A blank, unknown, or ambiguous
 permission field means **pending**, not approved.
@@ -192,13 +231,15 @@ permission field means **pending**, not approved.
 | Redistribution restrictions (data, annotations, outputs) |  |
 | Personal or sensitive information concerns and handling |  |
 | Approval status | Pending / Approved / Rejected |
+| Final eligibility authority | Project owner (user) |
 | Reviewer ID and review date |  |
 | Reviewer notes / unresolved questions |  |
 
 ### Approval rule
 
-Approve only after identity and provenance are recorded, authoritative terms
-have been reviewed, intended commercial-compatible use is explicitly supported,
+The project owner is the final authority for `pending`, `approved`, or
+`rejected`. Approve only after identity and provenance are recorded,
+authoritative terms have been reviewed, intended commercial-compatible use is explicitly supported,
 source-text storage/reproduction is permitted for the planned handling, and
 attribution, derivative, redistribution, privacy, storage, and retention
 conditions are resolved. Record the supporting evidence and reviewer decision.

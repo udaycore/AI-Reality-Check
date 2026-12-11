@@ -4,8 +4,10 @@ This protocol governs evaluation runs. No model-performance metrics should be cl
 
 Dataset collection is gated by the project [data governance policy](data_governance.md)
 and its [Source Eligibility Checklist](data_governance.md#source-eligibility-checklist).
-The storage, access, synchronization, and retention decisions identified there
-remain pending; do not begin AI-specific data collection until they are resolved.
+Policy decisions are recorded, but location/access configuration, OneDrive
+synchronization scope, local/external backup setup, and deletion operations
+remain pending verification. Do not begin AI-specific data collection until
+the required operational controls and source permissions have been verified.
 
 ## Evaluation arms and separation
 
@@ -19,7 +21,9 @@ Create a separately versioned English-language set covering generative AI, large
 
 ### Storage and license gate
 
-Before any download, copy, or annotation, complete the project's data governance gate and Source Eligibility Checklist. Keep AVeriTeC and AI-specific records separately identified. The recorded AVeriTeC license does not by itself resolve rights in third-party source passages; review the release terms and underlying source permissions for the intended storage and use. Do not collect AI-specific records while storage, access, synchronization, retention, or source permissions remain pending.
+Before any download, copy, or annotation, complete the project's data governance gate and Source Eligibility Checklist. Keep AVeriTeC and AI-specific records separately identified. The recorded AVeriTeC license does not by itself resolve rights in third-party source passages; review the release terms and underlying source permissions for the intended storage and use. Approved AI-specific private-data storage is `C:\AI_Reality_Check_Private_Data`; the OneDrive workspace is for code and documentation. Access is intended for the user's Windows account and essential administrators. Cloud backups are not approved; use a separately protected local or external drive, whose actual configuration remains pending verification. Retention is 12 months after project completion, with earlier deletion if data is no longer needed or permission is withdrawn. These decisions do not open the collection gate: operational controls and source permissions must be verified before collection.
+
+AI-specific dataset and source records use eligibility states `pending`, `approved`, and `rejected`. Missing eligibility defaults to `pending`; unknown states fail validation. The project owner is the final authority. Non-synthetic AI-specific scoring requires an explicitly approved dataset and every source to be approved, plus complete annotations. These status values record the user's decision and are not independent legal or permission verification. Synthetic test bundles remain marked `synthetic_test` and are never benchmark results.
 
 ## Label model
 
@@ -46,6 +50,19 @@ Report class support and missing labels. For undefined metric cases, show “not
 Each run should record the git commit, Python/dependency versions, model IDs and revisions, dataset ID/version/license/citation/hash, split manifest, all random seeds, metric configuration, threshold values, timestamp, and hardware/runtime details. Seed Python, NumPy, PyTorch CPU/GPU, and split generation. Note that seeds do not guarantee bitwise determinism across all hardware and library versions.
 
 Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries when later phases implement the runner.
+
+## Official AVeriTeC references
+
+## Annotation-quality reporting
+
+Annotation-quality reports are separate from system-performance metrics. For
+the four overall verdict classes, report paired sample size, class counts by
+annotator, raw agreement, and Cohen's kappa. If no paired verdicts exist or the
+kappa denominator is zero, report an undefined value and its reason. Missing
+annotations remain missing and are excluded from paired calculations. Report
+evidence-selection, relevance, NLI, and subclaim-assignment comparison counts
+and disagreement rates separately. A third person adjudicates all defined
+disagreements while the original annotations remain preserved.
 
 ## Official AVeriTeC references
 

@@ -6,7 +6,7 @@ import json
 import pytest
 
 from evaluation.data_loader import EvaluationDataError, load_evaluation_dataset
-from evaluation.schema import DatasetFamily, DatasetManifest
+from evaluation.schema import DatasetFamily, DatasetManifest, EligibilityStatus
 
 
 def manifest() -> DatasetManifest:
@@ -109,6 +109,96 @@ def test_jsonl_aliases_are_supported(tmp_path, suffix):
 def test_duplicate_identifier_is_reported_with_record_location(tmp_path):
     with pytest.raises(EvaluationDataError, match=r"line 2.*duplicate example_id"):
         load_evaluation_dataset(write_jsonl(tmp_path, [record(), record()]), manifest())
+
+
+def _ai_manifest() -> DatasetManifest:
+    return DatasetManifest(
+        "synthetic-ai-loader-fixture", DatasetFamily.AI_SPECIFIC, "synthetic-1",
+        "Synthetic test fixture only", "No external dataset", "https://example.org/synthetic-ai",
+    )
+
+
+def _ai_record() -> dict:
+    item = record("synthetic-ai-record")
+    item.update({
+        "family": "ai_specific",
+        "domain": "generative_ai",
+        "verdict": "Supported",
+    })
+    item.pop("original_label")
+    item["sources"][0]["eligibility_status"] = "approved"
+    item["annotations"] = [
+        {
+            "annotator_id": "synthetic-a",
+            "verdict": "Supported",
+            "justification": "Synthetic loader test judgment.",
+            "evidence_ids": ["evidence-1"],
+            "subclaim_evidence": [],
+            "evidence_judgments": [{
+                "evidence_id": "evidence-1",
+                "subclaim_id": None,
+                "relevant_to_claim": True,
+                "nli_label": "entailment",
+            }],
+        },
+        {
+            "annotator_id": "synthetic-b",
+            "verdict": "Supported",
+            "justification": "Synthetic loader test judgment.",
+            "evidence_ids": ["evidence-1"],
+            "subclaim_evidence": None,
+            "evidence_judgments": [{
+                "evidence_id": "evidence-1",
+                "subclaim_id": None,
+                "relevant_to_claim": None,
+                "nli_label": None,
+            }],
+        },
+    ]
+    return item
+
+
+def test_independent_evidence_judgments_round_trip_and_missing_values_stay_missing(tmp_path):
+    loaded = load_evaluation_dataset(write_jsonl(tmp_path, [_ai_record()]), _ai_manifest())
+    example = loaded.examples[0]
+
+    assert example.sources[0].eligibility_status == EligibilityStatus.APPROVED
+    assert example.annotations[0].evidence_judgments[0].relevant_to_claim is True
+    assert example.annotations[0].evidence_judgments[0].nli_label.value == "entailment"
+    assert example.annotations[1].evidence_judgments[0].relevant_to_claim is None
+    assert example.annotations[1].evidence_judgments[0].nli_label is None
+    assert example.annotations[0].subclaim_evidence == ()
+    assert example.annotations[1].subclaim_evidence is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("relevant_to_claim", "true", "Python bool"),
+        ("nli_label", "unknown", "nli_label must be one of"),
+        ("evidence_id", "missing-evidence", "unknown evidence or sub-claims"),
+    ],
+)
+def test_invalid_independent_evidence_judgments_fail_validation(tmp_path, field, value, message):
+    item = _ai_record()
+    item["annotations"][0]["evidence_judgments"][0][field] = value
+    with pytest.raises(EvaluationDataError, match=message):
+        load_evaluation_dataset(write_jsonl(tmp_path, [item]), _ai_manifest())
+
+
+def test_incomplete_annotation_and_gold_judgments_load_without_coercion(tmp_path):
+    item = _ai_record()
+    item["verdict"] = None
+    item["evidence"][0]["relevant_to_claim"] = None
+    item["evidence"][0]["nli_label"] = None
+    item["annotations"] = item["annotations"][:1]
+    item["annotations"][0]["verdict"] = None
+    loaded = load_evaluation_dataset(write_jsonl(tmp_path, [item]), _ai_manifest())
+
+    assert loaded.examples[0].verdict is None
+    assert loaded.examples[0].evidence[0].relevant_to_claim is None
+    assert loaded.examples[0].evidence[0].nli_label is None
+    assert len(loaded.examples[0].annotations) == 1
 
 
 @pytest.mark.parametrize("field", ["example_id", "family", "split", "claim", "domain", "verdict", "sources", "evidence"])

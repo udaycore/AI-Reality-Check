@@ -7,10 +7,13 @@ import json
 
 import pytest
 
+from evaluation.data_loader import load_evaluation_dataset
 from evaluation.predictions import PredictionBundleError
+from evaluation.testing import run_synthetic_evaluation_for_tests
 from evaluation.runner import (
     EvaluationRunError,
     MetricConfig,
+    _validate_ai_specific_scoring_readiness,
     run_evaluation,
     write_evaluation_result,
 )
@@ -25,7 +28,7 @@ def _source(source_id: str) -> dict:
         "license": "test fixture only",
         "document_id": f"doc-{source_id}",
         "publication_date": "2025-01-01",
-        "metadata": {"fixture": "synthetic"},
+        "metadata": {"fixture": "synthetic", "fixture_origin": "synthetic_test"},
     }
 
 
@@ -142,7 +145,7 @@ def _write_inputs(tmp_path, *, examples=None, bundle=None, manifest_hash=None):
 
 def _run(tmp_path, **kwargs):
     dataset_path, prediction_path, manifest, digest = _write_inputs(tmp_path, **kwargs)
-    result = run_evaluation(
+    result = run_synthetic_evaluation_for_tests(
         dataset_path,
         manifest,
         prediction_path,
@@ -211,7 +214,7 @@ def test_rejects_bundle_mismatch_and_prediction_id_errors(tmp_path, bundle_mutat
     bundle_mutation(bundle)
     dataset, predictions, manifest, _ = _write_inputs(tmp_path, bundle=bundle)
     with pytest.raises((EvaluationRunError, PredictionBundleError), match=message):
-        run_evaluation(dataset, manifest, predictions, split="test")
+        run_synthetic_evaluation_for_tests(dataset, manifest, predictions, split="test")
 
 
 def test_rejects_dataset_hash_mismatch(tmp_path) -> None:
@@ -219,7 +222,7 @@ def test_rejects_dataset_hash_mismatch(tmp_path) -> None:
         tmp_path, manifest_hash="0" * 64
     )
     with pytest.raises(EvaluationRunError, match="does not match"):
-        run_evaluation(dataset_path, manifest, prediction_path, split="test")
+        run_synthetic_evaluation_for_tests(dataset_path, manifest, prediction_path, split="test")
 
 
 def test_selected_split_is_explicit_and_empty_selection_fails(tmp_path) -> None:
@@ -231,7 +234,7 @@ def test_selected_split_is_explicit_and_empty_selection_fails(tmp_path) -> None:
         tmp_path, examples=examples, bundle=bundle
     )
     with pytest.raises(EvaluationRunError, match="no examples for requested split"):
-        run_evaluation(dataset, manifest, predictions, split="test")
+        run_synthetic_evaluation_for_tests(dataset, manifest, predictions, split="test")
 
 
 def test_averitec_official_split_assignments_are_used_as_supplied(tmp_path) -> None:
@@ -251,6 +254,7 @@ def test_ai_specific_leakage_is_checked_before_requested_split_filtering(tmp_pat
     def ai_example(example_id: str, split: str) -> dict:
         return {
             "example_id": example_id,
+            "fixture_origin": "synthetic_test",
             "family": "ai_specific",
             "split": split,
             "claim": duplicated_claim,
@@ -300,14 +304,222 @@ def test_ai_specific_leakage_is_checked_before_requested_split_filtering(tmp_pat
     bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
 
     with pytest.raises(EvaluationRunError, match="AI-specific dataset leakage validation failed"):
-        run_evaluation(dataset_path, manifest, bundle_path, split="test")
+        run_synthetic_evaluation_for_tests(dataset_path, manifest, bundle_path, split="test")
+
+
+def _approved_ai_record(*, source_status="approved", source_metadata=None) -> dict:
+    source = _source("source-ai-1")
+    if source_status is not None:
+        source["eligibility_status"] = source_status
+    if source_metadata:
+        source["metadata"].update(source_metadata)
+    return {
+        "example_id": "synthetic-ai-scoring-record",
+        "family": "ai_specific",
+        "split": "test",
+        "claim": "Synthetic AI claim for eligibility gate tests only.",
+        "domain": "generative_ai",
+        "verdict": "Supported",
+        "sources": [source],
+        "evidence": [{
+            "evidence_id": "evidence-ai-1",
+            "text": "Synthetic evidence passage for eligibility gate tests only.",
+            "source_id": "source-ai-1",
+            "relevant_to_claim": True,
+            "nli_label": "entailment",
+        }],
+        "subclaims": [],
+        "annotations": [
+            {
+                "annotator_id": annotator,
+                "verdict": "Supported",
+                "justification": "Synthetic test judgment only.",
+                "evidence_ids": ["evidence-ai-1"],
+                "subclaim_evidence": [],
+                "evidence_judgments": [{
+                    "evidence_id": "evidence-ai-1",
+                    "subclaim_id": None,
+                    "relevant_to_claim": True,
+                    "nli_label": "entailment",
+                }],
+            }
+            for annotator in ("synthetic-annotator-a", "synthetic-annotator-b")
+        ],
+    }
+
+
+def _write_ai_candidate_inputs(
+    tmp_path, *, dataset_status="approved", source_status="approved", extra=None,
+    source_metadata=None,
+):
+    record = _approved_ai_record(source_status=source_status, source_metadata=source_metadata)
+    if extra:
+        record.update(extra)
+    dataset_path = tmp_path / "synthetic-ai-dataset.jsonl"
+    dataset_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    bundle = _bundle_payload(
+        family="ai_specific",
+        version="synthetic-1",
+        predictions=[_prediction(
+            "synthetic-ai-scoring-record",
+            "Supported",
+            ["evidence-ai-1"],
+            nli=[{"evidence_id": "evidence-ai-1", "label": "entailment"}],
+            gold_nli=[{"evidence_id": "evidence-ai-1", "label": "entailment"}],
+        )],
+    )
+    bundle["dataset"]["dataset_id"] = "synthetic-ai-governance-fixture"
+    bundle["origin_declaration"] = "synthetic_test"
+    prediction_path = tmp_path / "synthetic-ai-predictions.json"
+    prediction_path.write_text(json.dumps(bundle), encoding="utf-8")
+    manifest = DatasetManifest(
+        dataset_id="synthetic-ai-governance-fixture",
+        family=DatasetFamily.AI_SPECIFIC,
+        version="synthetic-1",
+        license="Synthetic fixture only",
+        citation="Synthetic tests; no external source.",
+        source_url="https://example.org/synthetic-ai-governance",
+        eligibility_status=dataset_status,
+    )
+    return dataset_path, prediction_path, manifest
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected"])
+def test_ai_specific_pending_or_rejected_dataset_cannot_be_scored(tmp_path, status) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(tmp_path, dataset_status=status)
+    with pytest.raises(EvaluationRunError, match="dataset eligibility_status='approved'"):
+        loaded = load_evaluation_dataset(dataset, manifest)
+        _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
+
+
+def test_unknown_record_metadata_cannot_bypass_pending_dataset_eligibility(tmp_path) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(
+        tmp_path,
+        dataset_status="pending",
+        extra={"eligibility_status": "approved"},
+    )
+    with pytest.raises(EvaluationRunError, match="status is 'pending'"):
+        loaded = load_evaluation_dataset(dataset, manifest)
+        _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
+
+
+@pytest.mark.parametrize("source_status", ["pending", "rejected"])
+def test_pending_or_rejected_sources_cannot_be_scored(tmp_path, source_status) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(
+        tmp_path, source_status=source_status
+    )
+    with pytest.raises(EvaluationRunError, match="pending or rejected source IDs: source-ai-1"):
+        loaded = load_evaluation_dataset(dataset, manifest)
+        _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
+
+
+def test_unknown_source_metadata_cannot_override_missing_eligibility(tmp_path) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(
+        tmp_path,
+        source_status=None,
+        source_metadata={"eligibility_status": "approved"},
+    )
+    with pytest.raises(EvaluationRunError, match="pending or rejected source IDs: source-ai-1"):
+        loaded = load_evaluation_dataset(dataset, manifest)
+        _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
+
+
+def test_approved_ai_specific_records_pass_eligibility_gate(tmp_path) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(tmp_path)
+    loaded = load_evaluation_dataset(dataset, manifest)
+    _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
+
+
+def test_synthetic_ai_fixture_stays_marked_and_is_not_an_eligibility_approval(tmp_path) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(
+        tmp_path,
+        dataset_status="pending",
+        source_status="pending",
+    )
+    result = run_synthetic_evaluation_for_tests(dataset, manifest, predictions, split="test")
+
+    assert result.run["evaluation_origin_declaration"] == "synthetic_test"
+    assert result.dataset["eligibility_status"] == "pending"
+    assert result.dataset["eligibility_status_is_user_attested"] is False
+
+
+def test_test_only_path_requires_explicit_synthetic_dataset_marker(tmp_path) -> None:
+    dataset, predictions, manifest, _ = _write_inputs(tmp_path)
+    records = [json.loads(line) for line in dataset.read_text(encoding="utf-8").splitlines()]
+    for record in records:
+        for source in record["sources"]:
+            source["metadata"].pop("fixture_origin", None)
+    dataset.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="requires every dataset record.*synthetic_test"):
+        run_synthetic_evaluation_for_tests(
+            dataset, manifest, predictions, split="test"
+        )
+
+
+@pytest.mark.parametrize(
+    ("dataset_status", "source_status"),
+    [("pending", "approved"), ("approved", "pending")],
+)
+def test_uploaded_synthetic_declaration_cannot_bypass_production_eligibility(
+    tmp_path, dataset_status, source_status
+) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(
+        tmp_path, dataset_status=dataset_status, source_status=source_status
+    )
+    dataset_record = json.loads(dataset.read_text(encoding="utf-8"))
+    dataset_record["sources"][0]["metadata"].pop("fixture_origin", None)
+    dataset.write_text(json.dumps(dataset_record) + "\n", encoding="utf-8")
+    with pytest.raises(EvaluationRunError, match="test-only evaluation path"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+    bundle = json.loads(predictions.read_text(encoding="utf-8"))
+    bundle["origin_declaration"] = "benchmark_candidate"
+    predictions.write_text(json.dumps(bundle), encoding="utf-8")
+    message = (
+        "dataset eligibility_status='approved'"
+        if dataset_status != "approved"
+        else "pending or rejected source IDs"
+    )
+    with pytest.raises(EvaluationRunError, match=message):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+@pytest.mark.parametrize("marker_location", ["record", "source"])
+def test_production_runner_rejects_synthetic_origin_dataset_metadata(
+    tmp_path, marker_location
+) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(tmp_path)
+    record = json.loads(dataset.read_text(encoding="utf-8"))
+    if marker_location == "record":
+        record["origin_declaration"] = "synthetic_test"
+    else:
+        record["sources"][0]["metadata"]["fixture_origin"] = "synthetic_test"
+    dataset.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    bundle = json.loads(predictions.read_text(encoding="utf-8"))
+    bundle["origin_declaration"] = "benchmark_candidate"
+    predictions.write_text(json.dumps(bundle), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="explicitly marked.*synthetic_test"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+def test_approved_dataset_with_incomplete_annotation_cannot_be_scored(tmp_path) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(tmp_path)
+    records = [json.loads(line) for line in dataset.read_text(encoding="utf-8").splitlines()]
+    records[0]["annotations"][0]["evidence_judgments"][0]["nli_label"] = None
+    dataset.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="not complete for scoring.*relevance/NLI missing"):
+        loaded = load_evaluation_dataset(dataset, manifest)
+        _validate_ai_specific_scoring_readiness(manifest, loaded.examples)
 
 
 def test_rejects_prediction_files_for_wrong_selected_split(tmp_path) -> None:
     bundle = _bundle_payload(split="train")
     dataset, predictions, manifest, _ = _write_inputs(tmp_path, bundle=bundle)
     with pytest.raises(EvaluationRunError, match="prediction split"):
-        run_evaluation(dataset, manifest, predictions, split="test")
+        run_synthetic_evaluation_for_tests(dataset, manifest, predictions, split="test")
 
 
 def test_result_has_actual_utc_timestamp_stable_json_and_refuses_overwrite(tmp_path) -> None:

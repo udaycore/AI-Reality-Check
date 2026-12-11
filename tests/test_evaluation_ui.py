@@ -16,6 +16,10 @@ from evaluation.runner import (
     PredictionAlignmentError,
     run_evaluation,
 )
+from evaluation.testing import (
+    run_synthetic_averitec_classification_for_tests,
+    run_synthetic_evaluation_for_tests,
+)
 from evaluation.schema import DatasetFamily, DatasetManifest, EvaluationSplit
 from src import evaluation_ui
 from src.evaluation_ui import (
@@ -42,6 +46,7 @@ def _dataset_records() -> list[dict]:
     return [
         {
             "example_id": "synthetic-claim-1",
+            "fixture_origin": "synthetic_test",
             "family": "averitec",
             "split": "test",
             "claim": "Synthetic fixture claim.",
@@ -119,11 +124,16 @@ def _manifest_kwargs(**overrides) -> dict:
 def _evaluate_fixture(dataset_upload=None, prediction_upload=None, **overrides):
     if dataset_upload is None or prediction_upload is None:
         dataset_upload, prediction_upload = _uploads()
-    return evaluate_uploaded_files(
-        dataset_upload,
-        prediction_upload,
-        **_manifest_kwargs(**overrides),
-    )
+    # Explicit test harness: synthetic bytes reach the real runner core only
+    # through its isolated test-only entry point. Production UI has no such flag.
+    from unittest.mock import patch
+
+    with patch.object(evaluation_ui, "run_evaluation", run_synthetic_evaluation_for_tests):
+        return evaluate_uploaded_files(
+            dataset_upload,
+            prediction_upload,
+            **_manifest_kwargs(**overrides),
+        )
 
 
 def _make_synthetic_result():
@@ -142,11 +152,13 @@ def _make_synthetic_result():
             citation="Synthetic unit-test fixture; no external source.",
             source_url="https://example.org/synthetic-unit-test-fixture",
         )
-        return run_evaluation(dataset_path, manifest, prediction_path, split=EvaluationSplit.TEST)
+        return run_synthetic_evaluation_for_tests(
+            dataset_path, manifest, prediction_path, split=EvaluationSplit.TEST
+        )
 
 
 def test_valid_uploads_run_real_runner_and_temp_files_are_removed(monkeypatch) -> None:
-    actual_runner = evaluation_ui.run_evaluation
+    actual_runner = run_synthetic_evaluation_for_tests
     staged_paths: list[Path] = []
 
     def inspect_staging(dataset_path, manifest, prediction_path, *, split):
@@ -160,7 +172,10 @@ def test_valid_uploads_run_real_runner_and_temp_files_are_removed(monkeypatch) -
         return actual_runner(dataset_path, manifest, prediction_path, split=split)
 
     monkeypatch.setattr(evaluation_ui, "run_evaluation", inspect_staging)
-    result = _evaluate_fixture()
+    dataset_upload, prediction_upload = _uploads()
+    result = evaluate_uploaded_files(
+        dataset_upload, prediction_upload, **_manifest_kwargs()
+    )
 
     assert result.dataset["family"] == "averitec"
     assert result.run["evaluation_origin_declaration"] == "synthetic_test"
@@ -175,12 +190,14 @@ def test_csv_and_ndjson_dataset_uploads_are_supported(extension: str) -> None:
             buffer,
             fieldnames=(
                 "example_id", "family", "split", "claim", "domain", "verdict",
+                "fixture_origin",
                 "sources", "evidence", "original_label",
             ),
         )
         writer.writeheader()
         writer.writerow({
             "example_id": "synthetic-claim-1",
+            "fixture_origin": "synthetic_test",
             "family": "averitec",
             "split": "test",
             "claim": "Synthetic fixture claim.",
@@ -208,7 +225,10 @@ def test_temp_files_are_removed_when_runner_raises(monkeypatch) -> None:
 
     monkeypatch.setattr(evaluation_ui, "run_evaluation", fail_after_staging)
     with pytest.raises(EvaluationRunError, match="synthetic runner failure"):
-        _evaluate_fixture()
+        dataset_upload, prediction_upload = _uploads()
+        evaluate_uploaded_files(
+            dataset_upload, prediction_upload, **_manifest_kwargs()
+        )
     assert staged_paths and all(not path.exists() for path in staged_paths)
 
 
@@ -272,6 +292,13 @@ def test_invalid_manifest_is_rejected_before_upload_contents_are_read() -> None:
 def test_malformed_uploads_fail_and_cleanup_temp_directories(
     monkeypatch, dataset_bytes: bytes, prediction_bytes: bytes, message: str
 ) -> None:
+    if prediction_bytes == b"{ malformed":
+        # Keep this case focused on prediction parsing, rather than the earlier
+        # production guard for a fixture-origin dataset.
+        records = [json.loads(line) for line in dataset_bytes.decode().splitlines()]
+        for record in records:
+            record.pop("fixture_origin", None)
+        dataset_bytes = "".join(json.dumps(record) + "\n" for record in records).encode()
     actual_runner = evaluation_ui.run_evaluation
     staged_paths: list[Path] = []
 
@@ -311,6 +338,16 @@ def test_alignment_error_exposes_counts_ids_and_input_coverage(tmp_path) -> None
     assert error.missing_ids == ("synthetic-claim-1",)
     assert error.unexpected_ids == ("unexpected-claim",)
     assert error.coverage == 0.0
+
+
+def test_normal_upload_path_rejects_synthetic_origin_bundle() -> None:
+    records = _dataset_records()
+    records[0].pop("fixture_origin")
+    dataset_upload, prediction_upload = _uploads(records=records)
+    with pytest.raises(EvaluationRunError, match="test-only evaluation path"):
+        evaluate_uploaded_files(
+            dataset_upload, prediction_upload, **_manifest_kwargs()
+        )
 
 
 def test_alignment_error_display_labels_file_coverage_separately() -> None:
@@ -481,7 +518,7 @@ def test_averitec_upload_flow_scores_classification_only_and_cleans_temp_files(m
     train_upload, dev_upload = _averitec_uploads()
     bundle = _averitec_bundle()
     prediction_upload = FakeUpload("predictions.json", json.dumps(bundle).encode())
-    actual_runner = evaluation_ui.run_averitec_classification
+    actual_runner = run_synthetic_averitec_classification_for_tests
     staged_paths = []
 
     def inspect_staging(train_path, dev_path, manifest, prediction_path, *, split):
@@ -502,6 +539,41 @@ def test_averitec_upload_flow_scores_classification_only_and_cleans_temp_files(m
     assert result.final_verdict.accuracy.value == 1.0
     assert result.run["official_partition"] == "train"
     assert all(not path.exists() for path in staged_paths)
+
+
+def test_averitec_synthetic_upload_is_rejected_before_metrics_and_cleans_temp_files(
+    monkeypatch,
+):
+    import evaluation.averitec as averitec_module
+
+    actual_runner = evaluation_ui.run_averitec_classification
+    staged_directories = []
+
+    def inspect_and_run(train_path, dev_path, manifest, prediction_path, *, split):
+        assert train_path.is_file() and dev_path.is_file() and prediction_path.is_file()
+        staged_directories.append(train_path.parent)
+        return actual_runner(
+            train_path, dev_path, manifest, prediction_path, split=split
+        )
+
+    metric_calls = []
+
+    def unexpected_metric_call(*_args, **_kwargs):
+        metric_calls.append(True)
+        raise AssertionError("classification metrics must not run for synthetic bundles")
+
+    monkeypatch.setattr(evaluation_ui, "run_averitec_classification", inspect_and_run)
+    monkeypatch.setattr(averitec_module, "classification_metrics", unexpected_metric_call)
+    train, dev = _averitec_uploads()
+    predictions = FakeUpload("predictions.json", json.dumps(_averitec_bundle()).encode())
+
+    with pytest.raises(EvaluationRunError, match="Synthetic-origin AVeriTeC bundles"):
+        evaluate_averitec_uploaded_files(
+            train, dev, predictions, **_averitec_ui_kwargs()
+        )
+
+    assert metric_calls == []
+    assert staged_directories and all(not path.exists() for path in staged_directories)
 
 
 def test_averitec_upload_size_is_checked_for_every_file_before_any_read():

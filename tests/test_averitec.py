@@ -16,6 +16,7 @@ from evaluation.averitec import (
     run_averitec_classification,
 )
 from evaluation.runner import EvaluationRunError, PredictionAlignmentError
+from evaluation.testing import run_synthetic_averitec_classification_for_tests
 from evaluation.schema import (
     DatasetFamily,
     DatasetManifest,
@@ -237,7 +238,7 @@ def test_classification_only_runner_uses_existing_metrics_and_marks_other_groups
         train, dev, dataset_id="synthetic-averitec", sha256=conversion.combined_sha256
     )
 
-    result = run_averitec_classification(
+    result = run_synthetic_averitec_classification_for_tests(
         train, dev, manifest, prediction_path, split=EvaluationSplit.TRAIN
     )
 
@@ -255,6 +256,38 @@ def test_classification_only_runner_uses_existing_metrics_and_marks_other_groups
     assert exported["metrics"]["final_verdict"]["accuracy"]["value"] == pytest.approx(0.75)
 
 
+def test_production_runner_rejects_synthetic_bundle_before_metric_calculation(
+    tmp_path, monkeypatch
+) -> None:
+    import evaluation.averitec as averitec_module
+
+    train = _write_source(tmp_path / "train.json", [_raw("Synthetic claim.", "Supported")])
+    dev = _write_source(tmp_path / "dev.json", [_raw("Synthetic dev claim.", "Refuted")])
+    manifest = _manifest(train, dev, dataset_id="synthetic-averitec")
+    prediction_path = tmp_path / "predictions.json"
+    prediction_path.write_text(
+        json.dumps(_prediction_bundle(
+            manifest.dataset_id,
+            manifest.version,
+            "train",
+            [("averitec-train-000001", "Supported")],
+        )),
+        encoding="utf-8",
+    )
+    metric_calls = []
+
+    def unexpected_metric_call(*_args, **_kwargs):
+        metric_calls.append(True)
+        raise AssertionError("classification metrics must not run for synthetic bundles")
+
+    monkeypatch.setattr(averitec_module, "classification_metrics", unexpected_metric_call)
+    with pytest.raises(EvaluationRunError, match="Synthetic-origin AVeriTeC bundles"):
+        run_averitec_classification(
+            train, dev, manifest, prediction_path, split=EvaluationSplit.TRAIN
+        )
+    assert metric_calls == []
+
+
 def test_dev_records_are_evaluated_as_validation_without_reassignment(tmp_path) -> None:
     train = _write_source(tmp_path / "train.json", [_raw("Synthetic train claim.", "Supported")])
     dev = _write_source(tmp_path / "dev.json", [_raw("Synthetic dev claim.", "Refuted")])
@@ -265,7 +298,7 @@ def test_dev_records_are_evaluated_as_validation_without_reassignment(tmp_path) 
     )
     predictions = tmp_path / "predictions.json"
     predictions.write_text(json.dumps(bundle), encoding="utf-8")
-    result = run_averitec_classification(
+    result = run_synthetic_averitec_classification_for_tests(
         train,
         dev,
         manifest,
@@ -286,11 +319,15 @@ def test_alignment_and_manifest_hash_mismatches_block_classification(tmp_path) -
         manifest.dataset_id, manifest.version, "train", [("wrong-id", "Supported")]
     )), encoding="utf-8")
     with pytest.raises(PredictionAlignmentError, match="Prediction IDs must exactly match"):
-        run_averitec_classification(train, dev, manifest, predictions, split="train")
+        run_synthetic_averitec_classification_for_tests(
+            train, dev, manifest, predictions, split="train"
+        )
 
     wrong_hash = _manifest(train, dev, dataset_id="synthetic-averitec", sha256="0" * 64)
     predictions.write_text(json.dumps(_prediction_bundle(
         wrong_hash.dataset_id, wrong_hash.version, "train", [("averitec-train-000001", "Supported")]
     )), encoding="utf-8")
     with pytest.raises(EvaluationRunError, match="combined train/dev input hash"):
-        run_averitec_classification(train, dev, wrong_hash, predictions, split="train")
+        run_synthetic_averitec_classification_for_tests(
+            train, dev, wrong_hash, predictions, split="train"
+        )

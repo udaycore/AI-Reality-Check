@@ -449,13 +449,14 @@ _UNAVAILABLE = {
 }
 
 
-def run_averitec_classification(
+def _run_averitec_classification_impl(
     train_path: str | Path,
     dev_path: str | Path,
     manifest: DatasetManifest,
     predictions_path: str | Path,
     *,
     split: EvaluationSplit | str,
+    _allow_synthetic_test_fixture: bool = False,
 ) -> AVeriTeCEvaluationResult:
     """Evaluate only final-verdict classification for one official AVeriTeC partition."""
     if not isinstance(manifest, DatasetManifest):
@@ -486,6 +487,20 @@ def run_averitec_classification(
     if not prediction_file.is_file():
         raise EvaluationRunError(f"Prediction file was not found: {prediction_file}")
     bundle = load_prediction_bundle(prediction_file)
+    if bundle.origin_declaration == "synthetic_test":
+        if not _allow_synthetic_test_fixture:
+            raise EvaluationRunError(
+                "Synthetic-origin AVeriTeC bundles are restricted to the isolated "
+                "test-only evaluation path and cannot be scored by production evaluation."
+            )
+        if bundle.configuration.get("fixture_only") is not True:
+            raise EvaluationRunError(
+                "The test-only AVeriTeC path requires producer.configuration.fixture_only=true."
+            )
+    elif _allow_synthetic_test_fixture:
+        raise EvaluationRunError(
+            "The test-only AVeriTeC path accepts only bundles declared synthetic_test."
+        )
     identity_mismatches = []
     if bundle.dataset_id != manifest.dataset_id:
         identity_mismatches.append("dataset_id")
@@ -589,4 +604,22 @@ def run_averitec_classification(
         counts=counts,
         final_verdict=metrics,
         unavailable_metrics=_UNAVAILABLE,
+    )
+
+
+def run_averitec_classification(
+    train_path: str | Path,
+    dev_path: str | Path,
+    manifest: DatasetManifest,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+) -> AVeriTeCEvaluationResult:
+    """Run production AVeriTeC classification; synthetic bundles are test-only."""
+    return _run_averitec_classification_impl(
+        train_path,
+        dev_path,
+        manifest,
+        predictions_path,
+        split=split,
     )

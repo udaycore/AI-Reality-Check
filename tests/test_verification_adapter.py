@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from evaluation.predictions import NliPrediction, load_prediction_bundle
-from evaluation.runner import run_evaluation
+from evaluation.testing import run_synthetic_evaluation_for_tests
 from evaluation.schema import DatasetFamily, DatasetManifest, EvaluationSplit
 from evaluation.verification_adapter import (
     AdaptedVerification,
@@ -326,6 +326,7 @@ def test_end_to_end_synthetic_verification_adapter_and_evaluation_runner(tmp_pat
                 "url": "https://example.org/source",
                 "license": "synthetic test fixture only",
                 "document_id": "synthetic-document-1",
+                "metadata": {"fixture_origin": "synthetic_test"},
             }
         ],
         "evidence": [
@@ -372,7 +373,7 @@ def test_end_to_end_synthetic_verification_adapter_and_evaluation_runner(tmp_pat
     assert loaded_bundle.predictions[0].retrieved_evidence_ids == (evidence_id,)
     assert loaded_bundle.predictions[0].subclaim_attributions == ((subclaim_id, evidence_id),)
 
-    evaluation_result = run_evaluation(
+    evaluation_result = run_synthetic_evaluation_for_tests(
         dataset_path, manifest, prediction_path, split=EvaluationSplit.TEST
     )
 

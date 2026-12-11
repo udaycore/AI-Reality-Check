@@ -8,8 +8,11 @@ dataset files may be present in a working copy.
 
 Data collection, licensing, storage, retention, attribution, and commercial-use
 requirements are governed by [`docs/data_governance.md`](../docs/data_governance.md).
-AI-specific collection is not approved until its governance decisions and
-Source Eligibility Checklist are complete.
+Approved private AI-specific storage is `C:\AI_Reality_Check_Private_Data`;
+OneDrive is for code and documentation only. Access and operational storage
+controls still require verification, so the collection gate remains closed.
+Cloud backup is not approved; a separately protected local/external backup
+drive must be configured and verified before collection.
 
 ## Dataset families
 
@@ -209,9 +212,45 @@ input metadata, not proof of provenance. The runner preserves the declaration
 and marks it as self-reported in output. Synthetic test fixtures must not be
 reported as benchmark results.
 
+Both public production scoring entry points (`run_evaluation()` and
+`run_averitec_classification()`) reject bundles declaring `synthetic_test`.
+Automated tests that need synthetic records to exercise the scoring path use
+the isolated `evaluation.testing` helpers. Those helpers are not imported by
+the application or upload UI; the AVeriTeC helper additionally requires the
+producer configuration to explicitly mark the bundle as a fixture. This
+test-only route does not approve data or turn its results into benchmark
+evidence.
+
 The runner preserves the official split assignments for AVeriTeC. For the
 AI-specific family, it validates leakage across the full loaded dataset before
-selecting a split. Results include dataset and prediction SHA-256 hashes,
+selecting a split. Dataset and source eligibility use explicit `pending`,
+`approved`, and `rejected` states. Missing states default to pending and unknown
+states fail validation. Non-synthetic AI-specific scoring requires user-attested
+approval for the dataset and every source and complete annotations; an
+extra-metadata field cannot override the schema status. The project owner is
+the final eligibility authority. The runner does not verify legal permission.
+The `synthetic_test` origin remains explicitly self-reported and is never
+benchmark evidence; it bypasses eligibility only for synthetic test execution,
+not the requirement for usable gold metric labels. AVeriTeC does not receive
+AI-specific eligibility approvals or inferred evidence judgments.
+
+Annotation JSON fields preserve missing judgments as `null`, distinct from an
+explicit empty list. Each `AnnotationJudgment` can retain a verdict, selected
+evidence IDs, subclaim/evidence assignments, and per-evidence/per-subclaim
+relevance and NLI judgments. Optional adjudication is a separate record with a
+third person's decisions; original annotation objects are not modified.
+Existing records without these added fields remain loadable as missing values,
+but non-synthetic AI-specific scoring fails closed until required judgments
+are complete.
+
+`evaluation.annotation_quality.annotation_quality_report(examples)` returns
+four-class paired verdict sample size, missing counts, class counts by
+annotator, raw agreement, Cohen's kappa, and separate evidence-selection,
+relevance, NLI, and subclaim-assignment comparison/disagreement counts and
+rates. Undefined kappa is `null` with a reason. This is annotation-quality
+reporting, not a system-performance metric; no real-world results are implied.
+
+Results include dataset and prediction SHA-256 hashes,
 manifest citation/license/source fields, software and local Git provenance,
 metric configuration, the producer seed/configuration, and the actual UTC run
 timestamp. Metric calculations and JSON key ordering are deterministic, but

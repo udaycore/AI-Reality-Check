@@ -59,6 +59,8 @@ class PredictionBundle:
     dataset_version: str
     family: DatasetFamily
     split: EvaluationSplit
+    # Self-reported provenance only. The runner never treats this value as
+    # authorization to bypass eligibility or annotation requirements.
     origin_declaration: str
     producer_name: str
     model_id: str | None
@@ -255,6 +257,7 @@ def load_prediction_bundle(path: str | Path) -> PredictionBundle:
     family = _enum(dataset["family"], DatasetFamily, "dataset.family")
     split = _enum(dataset["split"], EvaluationSplit, "dataset.split")
 
+    # This is untrusted producer metadata, not a test-mode or eligibility flag.
     origin = _text(root["origin_declaration"], "origin_declaration")
     if origin not in _ORIGIN_DECLARATIONS:
         raise PredictionBundleError(
