@@ -285,6 +285,62 @@ The sample above describes API usage only; it does not provide data, predictions
 or results. See `evaluation/metrics.py` for the metric definitions and
 `evaluation/runner.py` for run validation and result fields.
 
+## Frozen dataset snapshots
+
+`evaluation.snapshots.create_snapshot()` creates a new, write-once directory
+from caller-supplied processed CSV, JSONL, or NDJSON evaluation files. The
+caller chooses the destination. The function refuses an existing destination,
+copies processed files under `data/`, validates them with
+`load_evaluation_dataset()`, and atomically publishes `snapshot_manifest.json`.
+It does not download data, assign or change splits, approve eligibility,
+perform inference, or calculate evaluation results. Snapshot creation is not a
+substitute for the AI-specific collection gate or production scoring checks.
+
+The version 1 manifest records the validated `DatasetManifest` identity and
+canonical SHA-256, optional source-manifest and original-input hashes, each
+copied file's relative path/size/SHA-256, total and per-split counts, per-split
+membership digests, explicit split policy/algorithm/seed/parameters, optional
+quarantine counts and conversion version, and optional provenance and
+limitations. Unknown optional provenance is `null`; no provenance is inferred.
+The creation timestamp is actual UTC by default; an optional timestamp is
+available for controlled tests.
+Original input and external source-manifest files are hashed in place and are
+not copied into the snapshot; their hashes are provenance records and cannot
+be rechecked by `verify_snapshot()` without the original files. Verification
+re-hashes every file contained in the snapshot.
+The current exploratory runner also expects a non-null
+`DatasetManifest.sha256` to match its single input dataset file. Binding that
+field to a frozen snapshot's processed-file hash when the recorded value
+describes original inputs remains an unresolved requirement for the later
+frozen-runner integration workstream; this snapshot infrastructure does not
+change runner behavior.
+
+The stable `snapshot_id` is `sha256-` plus SHA-256 over canonical UTF-8 JSON
+(sorted keys, compact separators, no non-finite numbers) of every manifest
+field except `snapshot_id`, `created_at_utc`, and `manifest_sha256`. Dataset
+identity, recorded input and processed-file hashes, membership digests, split
+configuration, exclusions, conversion version, provenance, and limitations
+participate; timestamp does not. `manifest_sha256` covers the complete
+manifest except itself, including timestamp, and detects accidental edits. It
+is not a digital signature or protection against deliberate hash recalculation.
+
+`load_snapshot_manifest()` validates the format version and both manifest
+hashes. `verify_snapshot()` re-hashes copied dataset files, reloads and
+schema-validates records, rejects duplicate IDs, verifies record totals and
+per-split membership digests, and applies the existing leakage validator to
+AI-specific snapshots. `verify_membership()` compares validated records with
+frozen membership independently of file hashing. Missing, replaced, malformed,
+or changed files fail verification. Snapshot directories are never updated in
+place; use a new destination for changed content.
+
+Snapshot tests use explicitly marked synthetic fixtures in pytest temporary
+directories. This implementation creates no real AVeriTeC or AI-specific
+snapshot, and fixtures are not benchmark data or results. Destinations are not
+hard-coded. Do not place private evaluation material in the OneDrive code
+workspace; storage, access, synchronization, and backup operational checks
+remain pending as recorded in
+[`docs/data_governance.md`](../docs/data_governance.md).
+
 ## Streamlit Evaluation page
 
 The application provides a conditional **Dashboard / Evaluation** navigation.

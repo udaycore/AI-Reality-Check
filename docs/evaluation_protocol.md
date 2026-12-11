@@ -47,6 +47,36 @@ Report class support and missing labels. For undefined metric cases, show “not
 
 ## Reproducibility and reporting
 
+### Frozen snapshot records
+
+Before final evaluation, freeze the exact processed dataset files into a new
+caller-selected snapshot directory with `evaluation.snapshots.create_snapshot`.
+Record the source `DatasetManifest`, original-input hashes when available,
+processed-file hashes, stable IDs and membership digests for every split,
+split policy/algorithm/seed/parameters, counts, exclusions, conversion version,
+provenance, limitations, and actual UTC creation timestamp. Missing optional
+provenance remains explicitly null; do not infer it. Do not overwrite a
+snapshot: content changes require a new destination and snapshot ID.
+
+Snapshot identity is SHA-256 over canonical JSON of all content and provenance
+fields except the snapshot ID, creation timestamp, and separate manifest
+integrity hash. The timestamp therefore documents when the freeze occurred
+without making unchanged content acquire a new identity. Verification must
+re-hash the frozen files, reload and validate the records, compare split
+membership digests, and run the existing AI-specific leakage check. The
+manifest integrity hash detects accidental edits but is not a signature.
+Snapshotting preserves assigned split membership; it does not assign or tune
+splits and does not approve dataset eligibility.
+
+Snapshot infrastructure tests use only explicit synthetic fixtures in
+temporary directories. Do not treat these fixtures as human annotations,
+benchmark candidates, or results. No real dataset is frozen by the snapshot
+infrastructure workstream. The collection gate remains closed until the
+operational controls and source permissions in
+[`data_governance.md`](data_governance.md) are verified. Do not create private
+snapshots in the OneDrive code workspace; the storage policy and pending
+operational checks continue to apply.
+
 Each run should record the git commit, Python/dependency versions, model IDs and revisions, dataset ID/version/license/citation/hash, split manifest, all random seeds, metric configuration, threshold values, timestamp, and hardware/runtime details. Seed Python, NumPy, PyTorch CPU/GPU, and split generation. Note that seeds do not guarantee bitwise determinism across all hardware and library versions.
 
 Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries when later phases implement the runner.
