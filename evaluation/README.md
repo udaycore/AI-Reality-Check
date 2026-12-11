@@ -102,6 +102,39 @@ retention decisions as pending until explicitly approved.
 
 ## Local evaluation runner
 
+### Canonical source identity
+
+`evaluation.source_identity.canonical_source_url()` computes a comparison key
+for leakage detection under policy version `source-url-v2`. It never rewrites
+the original URL stored in an `EvidenceSource`, follows redirects, or accesses
+the network. The key is a syntactic aid and does not prove that two URLs serve
+the same content.
+
+The policy accepts only absolute HTTP(S) URLs with valid hosts and ports and
+rejects user-info, malformed authorities, ambiguous IPv4 forms (including
+legacy hexadecimal, octal, shortened, and mixed numeric notation), scoped IPv6,
+backslashes, whitespace/control characters, and malformed percent escapes.
+It lowercases scheme and host, uses the `idna` 3.21 package with UTS #46
+non-transitional processing and STD3 rules (IDNA2008-compatible output),
+removes one terminal DNS dot and only the scheme's default port (80 for HTTP,
+443 for HTTPS), and compresses IPv6 literals.
+HTTP and HTTPS use the same key. It validates path, query, and fragment against
+RFC 3986 URI character syntax; raw non-ASCII text in those components must be
+percent-encoded. It removes RFC dot segments, decodes percent escapes only for
+unreserved characters, and uppercases escape hex digits without decoding
+reserved characters. It preserves path case and removes fragments. Query
+parameter order and duplicate parameters are preserved. An explicit empty `?`
+is retained, while an absent query remains absent; a query removed entirely by
+the tracking-parameter policy does not leave an empty marker.
+Only `utm_*`, `gclid`, `fbclid`, `dclid`, `gbraid`, `wbraid`, `msclkid`,
+`igshid`, `mc_cid`, and `mc_eid` are removed; unknown names and values remain.
+`www` aliases are not inferred. Redirects, mirrors, publisher aliases, and
+content equivalence require separate reviewed evidence and are not detected by
+this normalizer. `source-url-v2` changes the IDNA and percent-escape rules from
+the earlier `source-url-v1`; keys from different policy versions must not be
+compared directly. The IDNA package is pinned to 3.21 for reproducible mapping;
+upgrading it requires review of the policy's host-key behavior.
+
 ### Verification-result adapter
 
 `evaluation.verification_adapter.adapt_verification_result()` converts one

@@ -35,6 +35,39 @@ AVeriTeC’s source labels are retained verbatim and mapped through `evaluation.
 
 Retain official benchmark split assignments where supplied; do not infer or silently reshuffle them. For AI-specific examples, generate reproducible train/validation/test splits grouped by claim clusters, documents, and sources so none overlap across splits. Deduplicate normalized and near-duplicate claims/evidence across splits. Use validation data only to select retrieval/NLI cutoffs; freeze settings before test scoring. Test labels remain isolated until the evaluation run is frozen.
 
+### Canonical source URL identity
+
+The `evaluation.source_identity.canonical_source_url()` helper returns a
+versioned comparison key (`source-url-v2`) for source leakage checks. It does
+not rewrite the original citation URL in the dataset, fetch the URL, follow
+redirects, or establish that two URLs serve identical content. Keep original
+source URLs as provenance.
+
+The deterministic policy accepts absolute HTTP(S) URLs only. It rejects
+credentials, malformed authorities, ambiguous numeric hosts (including legacy
+hexadecimal, octal, shortened, and mixed numeric IPv4 notation), invalid ports,
+scoped IPv6, backslashes, whitespace/control characters, and malformed
+percent escapes. It lowercases scheme and host, applies the `idna` 3.21
+package's UTS #46 non-transitional processing with STD3 rules (IDNA2008-
+compatible output), removes one terminal hostname dot, removes only the
+scheme's default port (80 for HTTP, 443 for HTTPS), and compresses IPv6
+literals. HTTP and HTTPS variants share a key. It
+removes path dot segments, decodes percent-encoded unreserved characters only,
+uppercases percent-escape hex digits without decoding reserved characters, and
+preserves path case. Path, query, and fragment use RFC 3986 URI character
+syntax; raw non-ASCII component text must be percent-encoded. Fragments are
+removed. Query order and duplicate parameters are preserved. An explicitly
+empty query marker is retained; a marker left only by removed tracking
+parameters is not. Only `utm_*`,
+`gclid`, `fbclid`, `dclid`,
+`gbraid`, `wbraid`, `msclkid`, `igshid`, `mc_cid`, and `mc_eid` parameters are
+removed; unknown parameters and values are retained. No `www` alias is
+assumed. Redirects, mirrors, and publisher aliases remain outside this
+syntactic normalization policy and require separately reviewed evidence.
+`source-url-v2` changes IDNA and percent-escape behavior from `source-url-v1`;
+keys from the two versions must not be compared directly. The IDNA dependency
+is pinned to 3.21; upgrading it requires review of host-key behavior.
+
 ## Metric protocol
 
 - **Retrieval:** Precision@5, Recall@5, and MRR@10. Define the relevance judgment and eligible-query denominator in each report. Queries with no relevant gold passage are reported separately; do not assign undefined Recall/MRR values a fabricated score.
