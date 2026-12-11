@@ -6,16 +6,164 @@ import random
 import re
 import unicodedata
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from hashlib import sha256
 from math import isfinite
 from typing import Iterable
 
 from evaluation.schema import DatasetFamily, EvaluationExample, EvaluationSplit
+from evaluation.source_identity import (
+    SOURCE_IDENTITY_POLICY_VERSION,
+    SourceIdentityError,
+    canonical_source_url,
+)
 
 
 class SplitValidationError(ValueError):
     """Raised when split assignments are invalid or leak linked records."""
+
+
+SPLIT_AUDIT_POLICY_VERSION = "structured-split-audit-v1"
+DEFAULT_NEAR_DUPLICATE_THRESHOLD = 0.97
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAuditFinding:
+    """One deterministic duplicate group or near-duplicate pair."""
+
+    duplicate_type: str
+    matching_basis: str
+    match_key: str
+    example_ids: tuple[str, ...]
+    splits: tuple[str, ...]
+    pair_count: int
+    severity: str
+    similarity: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "duplicate_type": self.duplicate_type,
+            "matching_basis": self.matching_basis,
+            "match_key": self.match_key,
+            "example_ids": list(self.example_ids),
+            "splits": list(self.splits),
+            "pair_count": self.pair_count,
+            "severity": self.severity,
+            "similarity": self.similarity,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class InvalidSourceURL:
+    """A source citation that could not be safely assigned a canonical key."""
+
+    example_id: str
+    source_id: str
+    reason: str
+    severity: str = "blocking"
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "example_id": self.example_id,
+            "source_id": self.source_id,
+            "reason": self.reason,
+            "severity": self.severity,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAuditComponent:
+    """Connected assignment component; membership does not imply all-pairs matches."""
+
+    component_key: str
+    example_ids: tuple[str, ...]
+    splits: tuple[str, ...]
+
+    @property
+    def record_count(self) -> int:
+        return len(self.example_ids)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "component_key": self.component_key,
+            "example_ids": list(self.example_ids),
+            "record_count": self.record_count,
+            "splits": list(self.splits),
+            "membership_is_transitive": True,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAuditReport:
+    """Structured split leakage findings; same-split duplicates are warnings."""
+
+    audit_policy_version: str
+    source_identity_version: str
+    near_duplicate_threshold: float
+    near_duplicate_threshold_status: str
+    cross_split_duplicate_groups: tuple[SplitAuditFinding, ...]
+    same_split_duplicate_groups: tuple[SplitAuditFinding, ...]
+    unique_cross_split_pairs: tuple[tuple[str, str], ...]
+    unique_same_split_pairs: tuple[tuple[str, str], ...]
+    connected_components: tuple[SplitAuditComponent, ...]
+    invalid_source_urls: tuple[InvalidSourceURL, ...]
+    overall_outcome: str
+
+    @property
+    def counts(self) -> dict[str, object]:
+        def by_type(findings: tuple[SplitAuditFinding, ...]) -> dict[str, int]:
+            totals: dict[str, int] = defaultdict(int)
+            for finding in findings:
+                totals[finding.duplicate_type] += 1
+            return dict(sorted(totals.items()))
+
+        return {
+            "cross_split_finding_group_count": len(self.cross_split_duplicate_groups),
+            "same_split_finding_group_count": len(self.same_split_duplicate_groups),
+            "unique_cross_split_record_pair_count": len(self.unique_cross_split_pairs),
+            "unique_same_split_record_pair_count": len(self.unique_same_split_pairs),
+            "unique_cross_split_affected_record_count": len(
+                {item for pair in self.unique_cross_split_pairs for item in pair}
+            ),
+            "unique_same_split_affected_record_count": len(
+                {item for pair in self.unique_same_split_pairs for item in pair}
+            ),
+            "reason_specific_cross_split_pair_count": sum(
+                finding.pair_count for finding in self.cross_split_duplicate_groups
+            ),
+            "reason_specific_same_split_pair_count": sum(
+                finding.pair_count for finding in self.same_split_duplicate_groups
+            ),
+            "invalid_source_url_count": len(self.invalid_source_urls),
+            "blocking_finding_count": (
+                len(self.cross_split_duplicate_groups) + len(self.invalid_source_urls)
+            ),
+            "warning_finding_count": len(self.same_split_duplicate_groups),
+            "cross_split_by_type": by_type(self.cross_split_duplicate_groups),
+            "same_split_by_type": by_type(self.same_split_duplicate_groups),
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-ready report with stable ordering and key insertion order."""
+        return {
+            "audit_policy_version": self.audit_policy_version,
+            "source_identity_version": self.source_identity_version,
+            "near_duplicate_threshold": self.near_duplicate_threshold,
+            "near_duplicate_threshold_status": self.near_duplicate_threshold_status,
+            "cross_split_duplicate_groups": [
+                finding.to_dict() for finding in self.cross_split_duplicate_groups
+            ],
+            "same_split_duplicate_groups": [
+                finding.to_dict() for finding in self.same_split_duplicate_groups
+            ],
+            "unique_cross_split_pairs": [list(pair) for pair in self.unique_cross_split_pairs],
+            "unique_same_split_pairs": [list(pair) for pair in self.unique_same_split_pairs],
+            "connected_components": [item.to_dict() for item in self.connected_components],
+            "invalid_source_urls": [item.to_dict() for item in self.invalid_source_urls],
+            "counts": self.counts,
+            "overall_outcome": self.overall_outcome,
+        }
 
 
 def normalize_claim(claim: str) -> str:
@@ -37,7 +185,7 @@ def _validate_examples(examples: Iterable[EvaluationExample]) -> tuple[Evaluatio
     return values
 
 
-def _group_keys(example: EvaluationExample) -> set[tuple[str, str]]:
+def _non_url_group_keys(example: EvaluationExample) -> set[tuple[str, str]]:
     keys = {("claim", normalize_claim(example.claim))}
     for source in example.sources:
         keys.add(("source", source.source_id.casefold().strip()))
@@ -46,6 +194,24 @@ def _group_keys(example: EvaluationExample) -> set[tuple[str, str]]:
     for evidence in example.evidence:
         keys.add(("evidence_id", evidence.evidence_id.casefold().strip()))
         keys.add(("evidence_text", normalize_claim(evidence.text)))
+    return keys
+
+
+def _group_keys(
+    example: EvaluationExample, *, skip_invalid_source_urls: bool = False
+) -> set[tuple[str, str]]:
+    """Return exact identity keys, including versioned canonical source URLs."""
+    keys = _non_url_group_keys(example)
+    for source in example.sources:
+        try:
+            keys.add(("source_url", canonical_source_url(source.url)))
+        except SourceIdentityError as exc:
+            if skip_invalid_source_urls:
+                continue
+            raise SplitValidationError(
+                f"Invalid source URL for example {example.example_id!r}, "
+                f"source {source.source_id!r}: {exc}"
+            ) from exc
     return keys
 
 
@@ -128,10 +294,210 @@ def _near_duplicate_pairs(
                 yield left, right
 
 
+def _match_digest(duplicate_type: str, identity: str) -> str:
+    return sha256(f"{duplicate_type}\0{identity}".encode("utf-8")).hexdigest()
+
+
+def _validate_similarity_threshold(similarity_threshold: float) -> float:
+    if (
+        isinstance(similarity_threshold, bool)
+        or not isinstance(similarity_threshold, (int, float))
+        or not isfinite(similarity_threshold)
+        or not 0 < similarity_threshold <= 1
+    ):
+        raise SplitValidationError("similarity_threshold must be a finite number in (0, 1].")
+    return float(similarity_threshold)
+
+
+def _finding_sort_key(finding: SplitAuditFinding) -> tuple[object, ...]:
+    return (
+        finding.duplicate_type,
+        finding.matching_basis,
+        finding.match_key,
+        finding.splits,
+        finding.example_ids,
+        finding.similarity if finding.similarity is not None else -1.0,
+    )
+
+
+def audit_split_leakage(
+    examples: Iterable[EvaluationExample],
+    *,
+    similarity_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
+) -> SplitAuditReport:
+    """Return deterministic exact, near-duplicate, and URL leakage findings.
+
+    Cross-split matches block evaluation. Same-split duplicates are reported as
+    warnings. The 0.97 near-duplicate threshold is provisional and unvalidated.
+    Invalid source URLs block the audit because their source identity cannot be
+    checked safely.
+    """
+    threshold = _validate_similarity_threshold(similarity_threshold)
+    values = _validate_examples(examples)
+    locations: dict[
+        tuple[str, str], dict[EvaluationSplit, set[str]]
+    ] = defaultdict(lambda: defaultdict(set))
+    invalid_urls: set[tuple[str, str, str]] = set()
+
+    for example in values:
+        for kind, identity in _non_url_group_keys(example):
+            locations[(kind, identity)][example.split].add(example.example_id)
+        for source in example.sources:
+            try:
+                identity = canonical_source_url(source.url)
+            except SourceIdentityError as exc:
+                invalid_urls.add((example.example_id, source.source_id, str(exc)))
+            else:
+                locations[("source_url", identity)][example.split].add(example.example_id)
+
+    type_config = {
+        "claim": ("exact_duplicate_claim", "normalized claim text"),
+        "source": ("shared_source_id", "casefolded source_id"),
+        "document": ("shared_document_id", "casefolded document_id"),
+        "evidence_id": ("shared_evidence_id", "casefolded evidence_id"),
+        "evidence_text": (
+            "shared_normalized_evidence_text",
+            "NFKC, casefold, and whitespace-normalized evidence text",
+        ),
+        "source_url": (
+            "shared_canonical_source_url",
+            f"canonical_source_url ({SOURCE_IDENTITY_POLICY_VERSION})",
+        ),
+    }
+    cross_findings: list[SplitAuditFinding] = []
+    same_findings: list[SplitAuditFinding] = []
+    cross_pairs: set[tuple[str, str]] = set()
+    same_pairs: set[tuple[str, str]] = set()
+
+    def ordered_pair(left: str, right: str) -> tuple[str, str]:
+        return tuple(sorted((left, right)))
+
+    for (kind, identity), by_split in locations.items():
+        all_ids = tuple(sorted({item for ids in by_split.values() for item in ids}))
+        if len(all_ids) < 2:
+            continue
+        duplicate_type, basis = type_config[kind]
+        splits = tuple(sorted(split.value for split in by_split))
+        # Count cross-split record pairs without depending on mapping insertion order.
+        split_ids = [by_split[split] for split in sorted(by_split, key=lambda item: item.value)]
+        ordered_splits = sorted(by_split, key=lambda item: item.value)
+        for split in ordered_splits:
+            ids = sorted(by_split[split])
+            for left_index, left_id in enumerate(ids):
+                for right_id in ids[left_index + 1 :]:
+                    same_pairs.add(ordered_pair(left_id, right_id))
+        for left_index, left_split in enumerate(ordered_splits):
+            for right_split in ordered_splits[left_index + 1 :]:
+                for left_id in by_split[left_split]:
+                    for right_id in by_split[right_split]:
+                        cross_pairs.add(ordered_pair(left_id, right_id))
+        cross_pair_count = sum(
+            len(split_ids[left]) * len(split_ids[right])
+            for left in range(len(split_ids))
+            for right in range(left + 1, len(split_ids))
+        )
+        match_key = _match_digest(duplicate_type, identity)
+        if cross_pair_count:
+            cross_findings.append(
+                SplitAuditFinding(
+                    duplicate_type,
+                    basis,
+                    match_key,
+                    all_ids,
+                    splits,
+                    cross_pair_count,
+                    "blocking",
+                )
+            )
+        for split, ids in by_split.items():
+            ordered_ids = tuple(sorted(ids))
+            if len(ordered_ids) > 1:
+                same_findings.append(
+                    SplitAuditFinding(
+                        duplicate_type,
+                        basis,
+                        match_key,
+                        ordered_ids,
+                        (split.value,),
+                        len(ordered_ids) * (len(ordered_ids) - 1) // 2,
+                        "warning",
+                    )
+                )
+
+    text_records = _text_records(values)
+    seen_near_findings: set[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = set()
+    for kind, records in text_records.items():
+        duplicate_type = "near_duplicate_claim" if kind == "claim" else "near_duplicate_evidence_text"
+        basis = (
+            "SequenceMatcher.ratio over NFKC, casefold, and whitespace-normalized text"
+        )
+        for left, right in _near_duplicate_pairs(
+            records, threshold, cross_splits_only=False
+        ):
+            if left[2] == right[2]:
+                continue
+            pair_text = "\0".join(sorted((left[0], right[0])))
+            split_names = tuple(sorted((left[1].value, right[1].value)))
+            example_ids = tuple(sorted((left[2], right[2])))
+            match_key = _match_digest(duplicate_type, pair_text)
+            finding_identity = (duplicate_type, match_key, example_ids, split_names)
+            if finding_identity in seen_near_findings:
+                continue
+            seen_near_findings.add(finding_identity)
+            finding = SplitAuditFinding(
+                duplicate_type=duplicate_type,
+                matching_basis=basis,
+                match_key=match_key,
+                example_ids=example_ids,
+                splits=split_names,
+                pair_count=1,
+                severity="blocking" if left[1] != right[1] else "warning",
+                similarity=SequenceMatcher(None, left[0], right[0], autojunk=False).ratio(),
+            )
+            pair = ordered_pair(left[2], right[2])
+            if left[1] != right[1]:
+                cross_pairs.add(pair)
+            else:
+                same_pairs.add(pair)
+            (cross_findings if left[1] != right[1] else same_findings).append(finding)
+
+    cross = tuple(sorted(cross_findings, key=_finding_sort_key))
+    same = tuple(sorted(same_findings, key=_finding_sort_key))
+    invalid = tuple(
+        InvalidSourceURL(*item)
+        for item in sorted(invalid_urls, key=lambda value: (value[0], value[1], value[2]))
+    )
+    components = tuple(
+        SplitAuditComponent(
+            component_key=_match_digest("connected_component", "\0".join(stable_ids)),
+            example_ids=stable_ids,
+            splits=tuple(sorted({values[index].split.value for index in members})),
+        )
+        for stable_ids, members in _components(
+            values, threshold, skip_invalid_source_urls=True
+        )
+        if len(stable_ids) > 1
+    )
+    outcome = "blocked" if cross or invalid else "warning" if same else "clear"
+    return SplitAuditReport(
+        audit_policy_version=SPLIT_AUDIT_POLICY_VERSION,
+        source_identity_version=SOURCE_IDENTITY_POLICY_VERSION,
+        near_duplicate_threshold=threshold,
+        near_duplicate_threshold_status="provisional_unvalidated",
+        cross_split_duplicate_groups=cross,
+        same_split_duplicate_groups=same,
+        unique_cross_split_pairs=tuple(sorted(cross_pairs)),
+        unique_same_split_pairs=tuple(sorted(same_pairs)),
+        connected_components=components,
+        invalid_source_urls=invalid,
+        overall_outcome=outcome,
+    )
+
+
 def validate_split_leakage(
     examples: Iterable[EvaluationExample], *, similarity_threshold: float = 0.97
 ) -> None:
-    """Reject cross-split identifier, normalized text, and near-duplicate overlap.
+    """Reject cross-split identifier, normalized text, URL, and near-duplicate overlap.
 
     The configurable 0.97 string-similarity cutoff is an initial review threshold,
     not a scientifically validated value. It should be checked against the actual
@@ -174,13 +540,18 @@ def validate_split_leakage(
 
 
 def _components(
-    examples: tuple[EvaluationExample, ...], similarity_threshold: float
+    examples: tuple[EvaluationExample, ...],
+    similarity_threshold: float,
+    *,
+    skip_invalid_source_urls: bool = False,
 ) -> list[tuple[tuple[str, ...], list[int]]]:
-    """Group records linked by exact IDs/text and near-duplicate claim/evidence text."""
+    """Group records linked by IDs, canonical URLs, text, and near duplicates."""
     sets = _DisjointSet(len(examples))
     first_seen: dict[tuple[str, str], int] = {}
     for index, example in enumerate(examples):
-        for key in sorted(_group_keys(example)):
+        for key in sorted(
+            _group_keys(example, skip_invalid_source_urls=skip_invalid_source_urls)
+        ):
             previous_index = first_seen.setdefault(key, index)
             sets.union(index, previous_index)
 
@@ -207,7 +578,7 @@ def assign_reproducible_splits(
     train_fraction: float = 0.70,
     validation_fraction: float = 0.15,
     test_fraction: float = 0.15,
-    similarity_threshold: float = 0.97,
+    similarity_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD,
 ) -> tuple[EvaluationExample, ...]:
     """Assign AI-specific records deterministically while keeping linked groups intact.
 

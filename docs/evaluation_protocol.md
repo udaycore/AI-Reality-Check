@@ -35,6 +35,37 @@ AVeriTeC’s source labels are retained verbatim and mapped through `evaluation.
 
 Retain official benchmark split assignments where supplied; do not infer or silently reshuffle them. For AI-specific examples, generate reproducible train/validation/test splits grouped by claim clusters, documents, and sources so none overlap across splits. Deduplicate normalized and near-duplicate claims/evidence across splits. Use validation data only to select retrieval/NLI cutoffs; freeze settings before test scoring. Test labels remain isolated until the evaluation run is frozen.
 
+`evaluation.splits.audit_split_leakage()` produces a deterministic structured
+report under `structured-split-audit-v1`. It reports exact normalized claim
+duplicates, near-duplicate claims and evidence text, shared source IDs,
+document IDs, evidence IDs, normalized evidence text, and canonical source URL
+matches. Findings include matching basis, stable match-key digest, affected
+record IDs, split names, pair counts, and severity. Each exact finding group
+represents one identity/reason; each near-duplicate finding represents a direct
+record pair. Unique unordered record pairs are counted once across all reasons,
+while reason-specific pair counts sum pairs separately per reason and may count
+the same pair multiple times. Unique affected-record counts count each record
+ID once among those unique pairs. Finding-group counts are reason-specific
+groups, not unique connected components. Cross-split matches are blocking; same-split
+duplicates are separate warnings. Invalid source URLs block the audit because
+their canonical identity cannot be established. `validate_split_leakage()`
+continues to raise on cross-split leakage and malformed source URLs while
+allowing same-split duplicate findings. The 0.97 similarity threshold is
+configurable, provisional, and not scientifically validated.
+
+Canonical URL matches use `source-url-v2` and detect equivalent normalized
+URLs even when the records use different source IDs. AI-specific split
+assignment keeps records linked by these URLs together. AVeriTeC official
+train/dev membership remains under its adapter's control and is never
+reassigned.
+
+The report includes assignment connected components, calculated by transitive
+closure over direct matching edges. If A matches B and B matches C, all three
+are assigned together even if A does not directly match C. Component summaries
+list IDs and size but do not imply that all pairs directly match. This
+conservative policy can over-group records and affect split balance; direct
+matches are shown separately in the finding groups and unique-pair lists.
+
 ### Canonical source URL identity
 
 The `evaluation.source_identity.canonical_source_url()` helper returns a

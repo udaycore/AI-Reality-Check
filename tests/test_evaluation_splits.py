@@ -16,7 +16,9 @@ from evaluation.schema import (
     NliLabel,
 )
 from evaluation.splits import (
+    SPLIT_AUDIT_POLICY_VERSION,
     SplitValidationError,
+    audit_split_leakage,
     assign_reproducible_splits,
     normalize_claim,
     validate_split_leakage,
@@ -274,3 +276,364 @@ def test_near_duplicate_candidate_filter_scales_on_synthetic_records(monkeypatch
 
     validate_split_leakage(values)
     assert ratio_checks < len(values) * 10
+
+
+def _source_record(item, source_id: str, url: str, document_id: str | None = None):
+    return replace(
+        item,
+        sources=(EvidenceSource(
+            source_id, "Synthetic source", url, "synthetic-test", document_id=document_id
+        ),),
+    )
+
+
+def _audit_types(report, location: str = "cross_split_duplicate_groups") -> set[str]:
+    return {item.duplicate_type for item in getattr(report, location)}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected_type"),
+    [
+        (
+            example("exact-a", claim="Repeated synthetic claim."),
+            example("exact-b", EvaluationSplit.VALIDATION, claim="Repeated synthetic claim."),
+            "exact_duplicate_claim",
+        ),
+        (
+            example("near-a", claim="A model reached 90 percent accuracy in a test."),
+            example("near-b", EvaluationSplit.TEST,
+                    claim="A model reached 91 percent accuracy in a test."),
+            "near_duplicate_claim",
+        ),
+        (
+            _source_record(example("source-a"), "shared-source", "https://example.org/a"),
+            _source_record(example("source-b", EvaluationSplit.VALIDATION),
+                           "SHARED-SOURCE", "https://example.org/b"),
+            "shared_source_id",
+        ),
+        (
+            _source_record(example("document-a"), "source-a", "https://example.org/a", "doc-1"),
+            _source_record(example("document-b", EvaluationSplit.TEST),
+                           "source-b", "https://example.org/b", "DOC-1"),
+            "shared_document_id",
+        ),
+    ],
+)
+def test_structured_audit_reports_claim_source_and_document_duplicate_types(
+    left, right, expected_type
+):
+    report = audit_split_leakage([left, right])
+
+    assert report.overall_outcome == "blocked"
+    assert expected_type in _audit_types(report)
+    assert report.cross_split_duplicate_groups[0].severity == "blocking"
+
+
+def test_cross_split_group_reports_train_validation_and_test_membership():
+    report = audit_split_leakage([
+        example("all-splits-train", EvaluationSplit.TRAIN, claim="Same synthetic claim."),
+        example("all-splits-validation", EvaluationSplit.VALIDATION,
+                claim="Same synthetic claim."),
+        example("all-splits-test", EvaluationSplit.TEST, claim="Same synthetic claim."),
+    ])
+    finding = next(
+        item for item in report.cross_split_duplicate_groups
+        if item.duplicate_type == "exact_duplicate_claim"
+    )
+
+    assert finding.splits == ("test", "train", "validation")
+    assert finding.example_ids == (
+        "all-splits-test", "all-splits-train", "all-splits-validation"
+    )
+    assert finding.pair_count == 3
+
+
+def test_structured_audit_reports_shared_evidence_id_and_normalized_text():
+    left = _with_evidence(
+        example("ev-a", claim="Independent synthetic claim one."),
+        source_id="src-a", evidence_id="shared-ev", text="  Shared synthetic passage.  ",
+    )
+    right = _with_evidence(
+        example("ev-b", EvaluationSplit.TEST, claim="Independent synthetic claim two."),
+        source_id="src-b", evidence_id="SHARED-EV", text="shared   synthetic passage.",
+    )
+    report = audit_split_leakage([left, right])
+
+    assert {"shared_evidence_id", "shared_normalized_evidence_text"}.issubset(
+        _audit_types(report)
+    )
+
+
+def test_structured_audit_reports_near_duplicate_evidence_text():
+    left = _with_evidence(
+        example("near-evidence-a", claim="First distinct synthetic claim."),
+        source_id="src-a", evidence_id="evidence-a",
+        text="The synthetic model scored 90 percent on the benchmark.",
+    )
+    right = _with_evidence(
+        example("near-evidence-b", EvaluationSplit.VALIDATION,
+                claim="Second distinct synthetic claim."),
+        source_id="src-b", evidence_id="evidence-b",
+        text="The synthetic model scored 91 percent on the benchmark.",
+    )
+    report = audit_split_leakage([left, right])
+    finding = next(
+        item for item in report.cross_split_duplicate_groups
+        if item.duplicate_type == "near_duplicate_evidence_text"
+    )
+
+    assert finding.matching_basis.startswith("SequenceMatcher.ratio")
+    assert finding.similarity is not None and finding.similarity >= 0.97
+
+
+def test_near_duplicate_evidence_report_counts_record_pair_once():
+    from evaluation.schema import GoldEvidence
+
+    left_text = "The synthetic model scored 90 percent on a benchmark."
+    right_text = "The synthetic model scored 91 percent on a benchmark."
+    left = _with_evidence(
+        example("multi-near-a", claim="First unrelated statement."),
+        source_id="src-a", evidence_id="initial-a", text=left_text,
+    )
+    right = _with_evidence(
+        example("multi-near-b", EvaluationSplit.TEST, claim="Second unrelated statement."),
+        source_id="src-b", evidence_id="initial-b", text=right_text,
+    )
+    left = replace(left, evidence=(
+        GoldEvidence("left-a", left_text, "src-a"),
+        GoldEvidence("left-b", left_text, "src-a"),
+    ))
+    right = replace(right, evidence=(
+        GoldEvidence("right-a", right_text, "src-b"),
+        GoldEvidence("right-b", right_text, "src-b"),
+    ))
+
+    report = audit_split_leakage([left, right])
+    near_findings = [
+        item for item in report.cross_split_duplicate_groups
+        if item.duplicate_type == "near_duplicate_evidence_text"
+    ]
+    assert len(near_findings) == 1
+    assert near_findings[0].pair_count == 1
+
+
+def test_canonical_url_variants_match_across_different_source_ids():
+    left = _source_record(
+        example("url-a", claim="First synthetic claim."),
+        "source-a", "HTTP://Example.org:80/a/./paper?utm_source=test#top",
+    )
+    right = _source_record(
+        example("url-b", EvaluationSplit.TEST, claim="Second synthetic claim."),
+        "source-b", "https://example.org/a/paper",
+    )
+    report = audit_split_leakage([left, right])
+    findings = [
+        item for item in report.cross_split_duplicate_groups
+        if item.duplicate_type == "shared_canonical_source_url"
+    ]
+
+    assert len(findings) == 1
+    assert findings[0].example_ids == ("url-a", "url-b")
+    with pytest.raises(SplitValidationError, match="source_url"):
+        validate_split_leakage([left, right])
+
+
+def test_same_split_duplicates_are_warnings_not_blocking_leakage():
+    report = audit_split_leakage([
+        example("same-a", claim="Same synthetic claim."),
+        example("same-b", claim="Same synthetic claim."),
+    ])
+
+    assert report.overall_outcome == "warning"
+    assert report.cross_split_duplicate_groups == ()
+    assert len(report.same_split_duplicate_groups) == 1
+    finding = report.same_split_duplicate_groups[0]
+    assert finding.severity == "warning"
+    assert finding.example_ids == ("same-a", "same-b")
+    assert report.counts["unique_cross_split_record_pair_count"] == 0
+    assert report.counts["unique_same_split_record_pair_count"] == 1
+    assert report.counts["unique_cross_split_affected_record_count"] == 0
+    assert report.counts["unique_same_split_affected_record_count"] == 2
+    # The fail-closed interface blocks cross-split leakage, not same-split reuse.
+    validate_split_leakage([
+        example("same-a", claim="Same synthetic claim."),
+        example("same-b", claim="Same synthetic claim."),
+    ])
+
+
+def test_structured_audit_reports_overlapping_reasons_and_pair_counts():
+    first = _source_record(
+        example("overlap-a", claim="Shared synthetic claim."),
+        "same-source", "https://example.org/shared",
+    )
+    second = _source_record(
+        example("overlap-b", claim="Shared synthetic claim."),
+        "same-source", "https://example.org/shared",
+    )
+    third = _source_record(
+        example("overlap-c", EvaluationSplit.TEST, claim="Shared synthetic claim."),
+        "same-source", "https://example.org/shared",
+    )
+    report = audit_split_leakage([first, second, third])
+
+    assert {"exact_duplicate_claim", "shared_source_id", "shared_canonical_source_url"}.issubset(
+        _audit_types(report)
+    )
+    assert report.counts["unique_cross_split_record_pair_count"] == 2
+    assert report.counts["reason_specific_cross_split_pair_count"] == 6
+    assert report.counts["unique_cross_split_affected_record_count"] == 3
+    assert report.counts["unique_same_split_record_pair_count"] == 1
+    assert report.counts["reason_specific_same_split_pair_count"] == 3
+    assert report.counts["unique_same_split_affected_record_count"] == 2
+
+
+def test_unique_pair_and_record_counts_deduplicate_overlapping_reasons():
+    first = _source_record(
+        example("multi-reason-a", claim="A repeated synthetic claim."),
+        "shared-id", "https://example.org/repeated",
+    )
+    second = _source_record(
+        example("multi-reason-b", EvaluationSplit.TEST,
+                claim="A repeated synthetic claim."),
+        "shared-id", "https://example.org/repeated",
+    )
+    report = audit_split_leakage([first, second])
+
+    assert report.counts["unique_cross_split_record_pair_count"] == 1
+    assert report.counts["reason_specific_cross_split_pair_count"] == 3
+    assert report.counts["unique_cross_split_affected_record_count"] == 2
+    assert report.counts["cross_split_by_type"] == {
+        "exact_duplicate_claim": 1,
+        "shared_canonical_source_url": 1,
+        "shared_source_id": 1,
+    }
+
+
+def test_multiple_unique_pairs_sharing_record_count_affected_records_once():
+    first = _source_record(
+        example("shared-record-a", claim="A distinct synthetic claim."),
+        "shared-source", "https://example.org/a",
+    )
+    second = example("shared-record-b", EvaluationSplit.VALIDATION,
+                     claim="A distinct synthetic claim.")
+    third = _source_record(
+        example("shared-record-c", EvaluationSplit.TEST,
+                claim="Another distinct synthetic claim."),
+        "SHARED-SOURCE", "https://example.org/c",
+    )
+    report = audit_split_leakage([first, second, third])
+
+    assert report.unique_cross_split_pairs == (
+        ("shared-record-a", "shared-record-b"),
+        ("shared-record-a", "shared-record-c"),
+    )
+    assert report.counts["unique_cross_split_record_pair_count"] == 2
+    assert report.counts["unique_cross_split_affected_record_count"] == 3
+
+
+def test_near_duplicate_chain_component_does_not_claim_all_pairs_match():
+    claim_a = "a" * 1000
+    claim_b = "b" * 16 + "a" * 984
+    claim_c = "b" * 16 + "c" * 16 + "a" * 968
+    values = [
+        example("chain-a", claim=claim_a),
+        example("chain-b", claim=claim_b),
+        example("chain-c", claim=claim_c),
+    ]
+    report = audit_split_leakage(values)
+    assert report.to_dict() == audit_split_leakage(list(reversed(values))).to_dict()
+
+    assert report.unique_same_split_pairs == (("chain-a", "chain-b"), ("chain-b", "chain-c"))
+    assert ("chain-a", "chain-c") not in report.unique_same_split_pairs
+    component = next(
+        item for item in report.connected_components
+        if item.example_ids == ("chain-a", "chain-b", "chain-c")
+    )
+    assert component.record_count == 3
+    assert component.to_dict()["membership_is_transitive"] is True
+
+    independent = [
+        example(f"chain-independent-{index}", claim=claim)
+        for index, claim in enumerate((
+            "Synthetic meteorology statement.",
+            "Synthetic botany statement.",
+            "Synthetic geology statement.",
+        ))
+    ]
+    assigned = assign_reproducible_splits([*values, *independent], seed=41)
+    assignments = {item.example_id: item.split for item in assigned}
+    assert assignments["chain-a"] == assignments["chain-b"] == assignments["chain-c"]
+
+
+def test_unrelated_sources_are_not_grouped():
+    report = audit_split_leakage([
+        _source_record(
+            example("unrelated-a", claim="A synthetic statement about ocean tides."),
+            "source-a", "https://example.org/a",
+        ),
+        _source_record(
+            example("unrelated-b", EvaluationSplit.TEST,
+                    claim="A synthetic statement about mountain geology."),
+            "source-b", "https://other.example.net/b",
+        ),
+    ])
+    assert report.cross_split_duplicate_groups == ()
+    assert report.overall_outcome == "clear"
+
+
+def test_structured_audit_is_deterministic_and_input_order_independent():
+    values = [
+        example("stable-a", claim="A model achieved 90 percent accuracy."),
+        example("stable-b", EvaluationSplit.VALIDATION,
+                claim="A model achieved 91 percent accuracy."),
+        example("stable-c", EvaluationSplit.TEST, claim="An unrelated synthetic statement."),
+    ]
+    first = audit_split_leakage(values).to_dict()
+    second = audit_split_leakage(list(reversed(values))).to_dict()
+
+    assert first == second
+    assert first["audit_policy_version"] == SPLIT_AUDIT_POLICY_VERSION
+    assert first["source_identity_version"] == "source-url-v2"
+    assert first["near_duplicate_threshold"] == 0.97
+    assert first["near_duplicate_threshold_status"] == "provisional_unvalidated"
+
+
+def test_invalid_source_urls_are_reported_and_block_validation():
+    malformed = _source_record(
+        example("bad-url", claim="Synthetic invalid URL claim."),
+        "bad-source", "https://example.org/path|bad",
+    )
+    report = audit_split_leakage([malformed])
+
+    assert report.overall_outcome == "blocked"
+    assert report.counts["invalid_source_url_count"] == 1
+    assert report.invalid_source_urls[0].example_id == "bad-url"
+    with pytest.raises(SplitValidationError, match="Invalid source URL"):
+        validate_split_leakage([malformed])
+
+
+def test_canonical_url_grouping_keeps_reproducible_assignment_leakage_safe():
+    related = [
+        _source_record(example("url-group-a", source_id="id-a",
+                               claim="Synthetic claim about battery chemistry."), "id-a",
+                       "https://example.org/shared"),
+        _source_record(example("url-group-b", source_id="id-b",
+                               claim="Synthetic claim about marine biology."), "id-b",
+                       "http://EXAMPLE.org:80/shared"),
+    ]
+    subjects = [
+        "volcanic ash composition", "ancient pottery glazing", "solar panel storage",
+        "forest canopy mapping", "underwater acoustic signals", "weather balloon telemetry",
+    ]
+    independent = [
+        example(
+            f"url-independent-{index}", source_id=f"ind-{index}",
+            claim=f"A synthetic finding concerns {subject}.",
+        )
+        for index, subject in enumerate(subjects)
+    ]
+    assigned = assign_reproducible_splits([*related, *independent], seed=19)
+    by_id = {item.example_id: item.split for item in assigned}
+
+    assert by_id["url-group-a"] == by_id["url-group-b"]
+    validate_split_leakage(assigned)

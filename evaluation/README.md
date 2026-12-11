@@ -30,6 +30,41 @@ Schema validation does not mean a dataset has been collected or annotated. See
 [`docs/evaluation_protocol.md`](../docs/evaluation_protocol.md) and
 [`docs/annotation_guide.md`](../docs/annotation_guide.md).
 
+## Structured split audit
+
+`evaluation.splits.audit_split_leakage()` returns a deterministic report under
+`structured-split-audit-v1`. It reports exact normalized claim duplicates,
+near-duplicate claims and evidence text, shared source IDs, document IDs,
+evidence IDs, normalized evidence text, and canonical source URLs. Findings
+include their matching basis, a stable digest key, affected example IDs, split
+names, pair count, and severity. Each exact finding group represents one
+matched identity/reason; each near-duplicate finding represents a direct record
+pair. `unique_*_record_pair_count` counts each unordered record-ID pair once
+across all reasons. `reason_specific_*_pair_count` sums pairs separately for
+each reason and can count the same record pair more than once.
+`unique_*_affected_record_count` counts distinct record IDs among the unique
+pairs. `*_finding_group_count` counts reason-specific findings (one identity
+group or one near-duplicate pair), not unique connected components. Cross-split
+matches are blocking; same-split duplicates are separate
+warnings and do not make `validate_split_leakage()` fail. Invalid source URLs
+block the audit because they cannot be compared safely. The report records the
+source identity version and configurable 0.97 near-duplicate threshold; that
+threshold remains provisional and unvalidated.
+
+The report also lists connected assignment components. Components use
+transitive closure over direct matching edges: if A matches B and B matches C,
+A, B, and C are assigned together even when A does not directly match C. A
+component summary reports membership and size; it does not claim every pair in
+the component directly matches. This conservative grouping can over-group
+records and affect split balance. Direct matching reasons remain in the
+duplicate findings and unique-pair lists.
+
+Canonical URL matches use `source-url-v2`, so URL variants can link records
+even when their source IDs differ. AI-specific split assignment keeps those
+URL-linked records together; this extends linked-record grouping without
+changing the seeded assignment procedure. Preserve AVeriTeC official train/dev
+membership; never pass it through automatic AI-specific split assignment.
+
 ## AVeriTeC conversion and classification-only evaluation
 
 `evaluation.averitec.convert_averitec_dataset(train_path, dev_path,
