@@ -24,13 +24,19 @@ from evaluation.schema import (
     EvaluationExample,
     EvaluationSplit,
 )
-from evaluation.splits import SplitValidationError, validate_split_leakage
+from evaluation.splits import (
+    SplitConfiguration,
+    SplitValidationError,
+    validate_split_leakage,
+    verify_split_assignment,
+)
 
 
-SNAPSHOT_FORMAT_VERSION = 1
+SNAPSHOT_FORMAT_VERSION = 2
+LEGACY_SNAPSHOT_FORMAT_VERSION = 1
 SNAPSHOT_MANIFEST_FILENAME = "snapshot_manifest.json"
 _SHA256 = re.compile(r"^[a-f0-9]{64}$")
-_TOP_LEVEL_FIELDS = {
+_V1_TOP_LEVEL_FIELDS = {
     "format_version",
     "snapshot_id",
     "dataset",
@@ -47,6 +53,10 @@ _TOP_LEVEL_FIELDS = {
     "limitations",
     "created_at_utc",
     "manifest_sha256",
+}
+_V2_TOP_LEVEL_FIELDS = (_V1_TOP_LEVEL_FIELDS - {"split_assignment"}) | {
+    "split_configuration",
+    "split_verification",
 }
 
 
@@ -229,7 +239,11 @@ def _safe_filename(value: object, field: str) -> str:
 
 
 def _load_combined_examples(
-    root: Path, files: list[Mapping[str, Any]], manifest: DatasetManifest
+    root: Path,
+    files: list[Mapping[str, Any]],
+    manifest: DatasetManifest,
+    *,
+    similarity_threshold: float = 0.97,
 ) -> tuple[EvaluationExample, ...]:
     examples: list[EvaluationExample] = []
     seen_ids: set[str] = set()
@@ -252,7 +266,7 @@ def _load_combined_examples(
         raise SnapshotError("A snapshot must contain at least one validated evaluation record.")
     if manifest.family == DatasetFamily.AI_SPECIFIC:
         try:
-            validate_split_leakage(examples)
+            validate_split_leakage(examples, similarity_threshold=similarity_threshold)
         except SplitValidationError as exc:
             raise SnapshotError(f"AI-specific split leakage validation failed: {exc}") from exc
     return tuple(examples)
@@ -339,7 +353,8 @@ def create_snapshot(
     dataset_paths: Mapping[str, str | Path],
     manifest: DatasetManifest,
     *,
-    split_assignment: Mapping[str, Any],
+    split_assignment: Mapping[str, Any] | None = None,
+    split_configuration: SplitConfiguration | Mapping[str, Any] | None = None,
     original_input_paths: Mapping[str, str | Path] | None = None,
     source_manifest_file: str | Path | None = None,
     quarantine_counts: Mapping[str, int] | None = None,
@@ -352,8 +367,9 @@ def create_snapshot(
 
     ``dataset_paths`` are copied into ``<destination>/data``. Optional original
     inputs and a source-manifest file are hashed in place and are not copied.
-    ``split_assignment`` must explicitly document its policy/algorithm/seed and
-    parameters; use ``seed=None`` when a seed is not applicable or unknown.
+    New AI-specific snapshots require a supported ``SplitConfiguration`` and
+    store independently recomputed assignment results in format v2. AVeriTeC
+    retains its official supplied partitions and the legacy v1 metadata path.
     """
     target = Path(destination)
     if target.exists() or target.is_symlink():
@@ -362,7 +378,31 @@ def create_snapshot(
         raise SnapshotError("dataset_paths must map at least one filename to a local dataset file.")
     if not isinstance(manifest, DatasetManifest):
         raise SnapshotError("manifest must be a validated DatasetManifest instance.")
-    split_config = _validate_split_assignment(split_assignment)
+    verified_config: SplitConfiguration | None = None
+    if manifest.family == DatasetFamily.AI_SPECIFIC:
+        if split_configuration is None:
+            raise SnapshotError(
+                "AI-specific snapshots require a versioned split_configuration."
+            )
+        if split_assignment is not None:
+            raise SnapshotError(
+                "AI-specific snapshots do not accept caller-supplied split_assignment metadata."
+            )
+        try:
+            verified_config = (
+                split_configuration
+                if isinstance(split_configuration, SplitConfiguration)
+                else SplitConfiguration.from_dict(dict(split_configuration))
+            )
+        except (TypeError, ValueError) as exc:
+            raise SnapshotError(f"Invalid split_configuration: {exc}") from exc
+        split_config: dict[str, Any] | None = None
+    else:
+        if split_configuration is not None:
+            raise SnapshotError("AVeriTeC snapshots preserve official partitions and cannot use automatic split configuration.")
+        if split_assignment is None:
+            raise SnapshotError("AVeriTeC snapshots require explicit split_assignment provenance.")
+        split_config = _validate_split_assignment(split_assignment)
     quarantine = _validate_count_mapping(quarantine_counts, "quarantine_counts")
     if conversion_version is not None and (
         not isinstance(conversion_version, str) or not conversion_version.strip()
@@ -445,10 +485,32 @@ def create_snapshot(
                     }
                 )
 
-            examples = _load_combined_examples(staging, processed_records, manifest)
+            examples = _load_combined_examples(
+                staging,
+                processed_records,
+                manifest,
+                similarity_threshold=(
+                    verified_config.near_duplicate_threshold
+                    if verified_config is not None
+                    else 0.97
+                ),
+            )
             split_membership = compute_membership_digests(examples)
+            split_verification = None
+            if verified_config is not None:
+                try:
+                    split_verification = verify_split_assignment(examples, verified_config)
+                except SplitValidationError as exc:
+                    raise SnapshotError(f"Split assignment verification failed: {exc}") from exc
+                if not split_verification.verified:
+                    mismatched_ids = [item["example_id"] for item in split_verification.mismatches]
+                    raise SnapshotError(
+                        "Split assignment does not match the configured deterministic assignment; "
+                        f"mismatched example IDs: {mismatched_ids}."
+                    )
+            version = SNAPSHOT_FORMAT_VERSION if verified_config is not None else LEGACY_SNAPSHOT_FORMAT_VERSION
             snapshot: dict[str, Any] = {
-                "format_version": SNAPSHOT_FORMAT_VERSION,
+                "format_version": version,
                 "snapshot_id": "",
                 "dataset": dataset_identity,
                 "source_manifest_sha256": source_manifest_hash,
@@ -459,7 +521,6 @@ def create_snapshot(
                 "processed_files": processed_records,
                 "record_count": len(examples),
                 "split_membership": split_membership,
-                "split_assignment": split_config,
                 "quarantine_counts": quarantine,
                 "conversion_version": conversion_version,
                 "provenance": (
@@ -471,6 +532,11 @@ def create_snapshot(
                 "created_at_utc": _utc_timestamp(created_at_utc),
                 "manifest_sha256": "",
             }
+            if verified_config is None:
+                snapshot["split_assignment"] = split_config
+            else:
+                snapshot["split_configuration"] = verified_config.to_dict()
+                snapshot["split_verification"] = split_verification.to_dict()
             snapshot["snapshot_id"] = _snapshot_id(snapshot)
             snapshot["manifest_sha256"] = _integrity_hash(snapshot)
             (staging / SNAPSHOT_MANIFEST_FILENAME).write_bytes(
@@ -510,15 +576,16 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _validate_manifest(snapshot: object) -> dict[str, Any]:
-    if not isinstance(snapshot, dict) or set(snapshot) != _TOP_LEVEL_FIELDS:
-        raise SnapshotError("Snapshot manifest has missing or unsupported fields.")
+    if not isinstance(snapshot, dict):
+        raise SnapshotError("Snapshot manifest must be a JSON object.")
     version = snapshot.get("format_version")
-    if (
-        isinstance(version, bool)
-        or not isinstance(version, int)
-        or version != SNAPSHOT_FORMAT_VERSION
-    ):
+    if isinstance(version, bool) or not isinstance(version, int) or version not in {
+        LEGACY_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION
+    }:
         raise SnapshotError(f"Unsupported snapshot format version: {version!r}.")
+    expected_fields = _V1_TOP_LEVEL_FIELDS if version == LEGACY_SNAPSHOT_FORMAT_VERSION else _V2_TOP_LEVEL_FIELDS
+    if set(snapshot) != expected_fields:
+        raise SnapshotError("Snapshot manifest has missing or unsupported fields.")
     for field in ("snapshot_id", "source_manifest_sha256", "manifest_sha256"):
         value = snapshot.get(field)
         digest = (
@@ -636,9 +703,21 @@ def _validate_manifest(snapshot: object) -> dict[str, Any]:
     split_total = sum(item["record_count"] for item in snapshot["split_membership"].values())
     if split_total != snapshot["record_count"]:
         raise SnapshotError("Snapshot split counts do not sum to record_count.")
-    if not isinstance(snapshot.get("split_assignment"), dict):
-        raise SnapshotError("Snapshot split_assignment must be a JSON object.")
-    _validate_split_assignment(snapshot["split_assignment"])
+    if version == LEGACY_SNAPSHOT_FORMAT_VERSION:
+        if not isinstance(snapshot.get("split_assignment"), dict):
+            raise SnapshotError("Snapshot split_assignment must be a JSON object.")
+        _validate_split_assignment(snapshot["split_assignment"])
+    else:
+        dataset_family = dataset_manifest.family
+        if dataset_family != DatasetFamily.AI_SPECIFIC:
+            raise SnapshotError("Snapshot format v2 is reserved for verified AI-specific assignments.")
+        try:
+            SplitConfiguration.from_dict(snapshot.get("split_configuration"))
+        except (TypeError, ValueError) as exc:
+            raise SnapshotError(f"Snapshot split_configuration is invalid: {exc}") from exc
+        verification = snapshot.get("split_verification")
+        if not isinstance(verification, dict) or verification.get("verified") is not True:
+            raise SnapshotError("Snapshot split_verification must contain a verified result.")
     timestamp = snapshot.get("created_at_utc")
     if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
         raise SnapshotError("Snapshot created_at_utc must be an ISO UTC timestamp ending in Z.")
@@ -706,10 +785,31 @@ def verify_snapshot(snapshot_directory: str | Path) -> dict[str, Any]:
             raise SnapshotError(f"Could not inspect frozen dataset file {relative}: {exc}") from exc
         if size != item["size_bytes"] or sha256_file(path) != item["sha256"]:
             raise SnapshotError(f"Frozen dataset file hash or size changed: {relative}")
+    config_for_loading = (
+        SplitConfiguration.from_dict(snapshot["split_configuration"])
+        if snapshot["format_version"] == SNAPSHOT_FORMAT_VERSION
+        else None
+    )
     examples = _load_combined_examples(
-        resolved_root, snapshot["processed_files"], dataset_manifest
+        resolved_root,
+        snapshot["processed_files"],
+        dataset_manifest,
+        similarity_threshold=(
+            config_for_loading.near_duplicate_threshold if config_for_loading else 0.97
+        ),
     )
     if len(examples) != snapshot["record_count"]:
         raise SnapshotError("Frozen dataset record count does not match the snapshot manifest.")
     verify_membership(examples, snapshot["split_membership"])
+    if snapshot["format_version"] == SNAPSHOT_FORMAT_VERSION:
+        try:
+            configuration = config_for_loading
+            assert configuration is not None
+            recomputed = verify_split_assignment(examples, configuration).to_dict()
+        except (SplitValidationError, TypeError, ValueError) as exc:
+            raise SnapshotError(f"Frozen split assignment could not be verified: {exc}") from exc
+        if not recomputed.get("verified"):
+            raise SnapshotError("Frozen dataset split assignments do not match the recorded configuration.")
+        if recomputed != snapshot["split_verification"]:
+            raise SnapshotError("Frozen split verification results do not match independent recomputation.")
     return snapshot

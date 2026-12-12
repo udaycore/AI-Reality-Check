@@ -17,13 +17,143 @@ from evaluation.schema import (
 )
 from evaluation.splits import (
     SPLIT_AUDIT_POLICY_VERSION,
+    SplitConfiguration,
     SplitValidationError,
     audit_split_leakage,
     assign_reproducible_splits,
     normalize_claim,
     validate_split_leakage,
+    verify_split_assignment,
 )
 import evaluation.splits as split_module
+
+
+def _independent_records(count: int = 12):
+    topics = (
+        "astronomical spectroscopy stellar atmospheres",
+        "botanical taxonomy alpine ecosystems",
+        "geological stratigraphy volcanic deposits",
+        "marine acoustics deep ocean currents",
+        "ceramic chemistry ancient kiln glazing",
+        "meteorological telemetry upper atmosphere",
+        "agricultural irrigation desert soil salinity",
+        "linguistic phonology endangered dialects",
+        "materials science polymer fatigue testing",
+        "ecological migration wetland bird populations",
+        "archaeological isotope analysis bronze artifacts",
+        "renewable energy geothermal reservoir mapping",
+    )
+    return [
+        example(
+            f"configuration-{index:02}",
+            claim=f"Synthetic fixture report on {topics[index % len(topics)]}.",
+        )
+        for index in range(count)
+    ]
+
+
+def test_split_configuration_round_trips_with_supported_versions():
+    config = SplitConfiguration(seed=17)
+    assert SplitConfiguration.from_dict(config.to_dict()) == config
+    assert config.to_dict()["source_url_normalization_version"] == "source-url-v2"
+    assert config.to_dict()["near_duplicate_threshold"] == 0.97
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"seed": True},
+        {"seed": 1.5},
+        {"seed": 1, "train_fraction": 0.0},
+        {"seed": 1, "train_fraction": 0.7, "validation_fraction": 0.2, "test_fraction": 0.2},
+        {"seed": 1, "near_duplicate_threshold": 0},
+        {"seed": 1, "near_duplicate_threshold": float("nan")},
+        {"seed": 1, "schema_version": 99},
+        {"seed": 1, "algorithm_version": "future"},
+        {"seed": 1, "audit_policy_version": "unknown"},
+        {"seed": 1, "source_url_normalization_version": "source-url-v1"},
+        {"seed": 1, "grouping_policy_version": "unknown"},
+        {"seed": 1, "text_normalization_version": "unknown"},
+        {"seed": 1, "near_duplicate_algorithm": "unknown"},
+        {"seed": 1, "randomization_policy_version": "unknown"},
+    ],
+)
+def test_invalid_split_configuration_is_rejected(kwargs):
+    with pytest.raises(SplitValidationError):
+        SplitConfiguration(**kwargs)
+
+
+def test_assignment_verification_reproduces_expected_membership_and_actual_counts():
+    config = SplitConfiguration(seed=29, train_fraction=0.6, validation_fraction=0.2, test_fraction=0.2)
+    records = assign_reproducible_splits(_independent_records(), seed=config.seed,
+                                         train_fraction=config.train_fraction,
+                                         validation_fraction=config.validation_fraction,
+                                         test_fraction=config.test_fraction)
+    report = verify_split_assignment(records, config)
+    assert report.verified is True
+    assert report.mismatches == ()
+    assert sum(report.actual_counts.values()) == len(records)
+    assert sum(report.actual_fractions.values()) == pytest.approx(1.0)
+    assert report.input_order_independent is True
+    assert report.connected_group_integrity is True
+    assert report.to_dict() == verify_split_assignment(list(reversed(records)), config).to_dict()
+
+
+def test_assignment_verification_reports_exact_split_mismatches():
+    config = SplitConfiguration(seed=13)
+    records = assign_reproducible_splits(_independent_records(), seed=config.seed)
+    changed = list(records)
+    index = next(i for i, item in enumerate(changed) if item.split == EvaluationSplit.TRAIN)
+    changed[index] = replace(changed[index], split=EvaluationSplit.TEST)
+    report = verify_split_assignment(changed, config)
+    assert report.verified is False
+    assert report.mismatches == ({
+        "example_id": changed[index].example_id,
+        "expected_split": "train",
+        "actual_split": "test",
+    },)
+
+
+def test_changed_seed_and_requested_ratios_are_detected():
+    records = assign_reproducible_splits(_independent_records(), seed=13)
+    changed_seed = verify_split_assignment(records, SplitConfiguration(seed=71))
+    changed_ratios = verify_split_assignment(
+        records,
+        SplitConfiguration(seed=13, train_fraction=0.5, validation_fraction=0.3, test_fraction=0.2),
+    )
+    assert not changed_seed.verified
+    assert changed_seed.mismatches
+    assert not changed_ratios.verified
+    assert changed_ratios.mismatches
+
+
+def test_assignment_verification_rejects_empty_single_and_averitec_inputs():
+    config = SplitConfiguration(seed=5)
+    with pytest.raises(SplitValidationError, match="At least one"):
+        verify_split_assignment([], config)
+    with pytest.raises(SplitValidationError, match="At least three independent"):
+        verify_split_assignment(_independent_records(1), config)
+    official = replace(example("official", claim="Synthetic AVeriTeC fixture"), family=DatasetFamily.AVERITEC,
+                       split=EvaluationSplit.VALIDATION, original_label="Not Enough Evidence")
+    with pytest.raises(SplitValidationError, match="AI-specific records only"):
+        verify_split_assignment([official], config)
+
+
+def test_connected_groups_must_remain_in_one_actual_split():
+    linked = [
+        example("linked-one", claim="Synthetic linked claim alpha."),
+        example("linked-two", claim="Synthetic linked claim alpha."),
+    ]
+    independent = _independent_records(6)
+    records = assign_reproducible_splits([*linked, *independent], seed=5)
+    moved = list(records)
+    linked_index = next(i for i, item in enumerate(moved) if item.example_id == "linked-two")
+    moved[linked_index] = replace(moved[linked_index], split=EvaluationSplit.TEST
+                                  if moved[linked_index].split != EvaluationSplit.TEST
+                                  else EvaluationSplit.TRAIN)
+    report = verify_split_assignment(moved, SplitConfiguration(seed=5))
+    assert report.connected_group_integrity is False
+    assert ("linked-one", "linked-two") in report.connected_group_violations
 
 
 def example(

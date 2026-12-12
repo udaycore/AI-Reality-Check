@@ -26,6 +26,156 @@ class SplitValidationError(ValueError):
 
 SPLIT_AUDIT_POLICY_VERSION = "structured-split-audit-v1"
 DEFAULT_NEAR_DUPLICATE_THRESHOLD = 0.97
+SPLIT_CONFIGURATION_SCHEMA_VERSION = 1
+SPLIT_ALGORITHM_ID = "grouped-seeded-greedy"
+SPLIT_ALGORITHM_VERSION = "1"
+SPLIT_GROUPING_POLICY_VERSION = "connected-components-v1"
+SPLIT_TEXT_NORMALIZATION_VERSION = "nfkc-casefold-whitespace-v1"
+SPLIT_NEAR_DUPLICATE_ALGORITHM = "sequence-matcher-ratio-autojunk-false-v1"
+SPLIT_RANDOMIZATION_POLICY_VERSION = "python-random-shuffle-stable-component-order-v1"
+
+
+@dataclass(frozen=True, slots=True)
+class SplitConfiguration:
+    """Validated, versioned inputs that materially determine split assignments."""
+
+    seed: int
+    train_fraction: float = 0.70
+    validation_fraction: float = 0.15
+    test_fraction: float = 0.15
+    near_duplicate_threshold: float = DEFAULT_NEAR_DUPLICATE_THRESHOLD
+    schema_version: int = SPLIT_CONFIGURATION_SCHEMA_VERSION
+    algorithm_id: str = SPLIT_ALGORITHM_ID
+    algorithm_version: str = SPLIT_ALGORITHM_VERSION
+    grouping_policy_version: str = SPLIT_GROUPING_POLICY_VERSION
+    text_normalization_version: str = SPLIT_TEXT_NORMALIZATION_VERSION
+    near_duplicate_algorithm: str = SPLIT_NEAR_DUPLICATE_ALGORITHM
+    randomization_policy_version: str = SPLIT_RANDOMIZATION_POLICY_VERSION
+    audit_policy_version: str = SPLIT_AUDIT_POLICY_VERSION
+    source_url_normalization_version: str = SOURCE_IDENTITY_POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.schema_version, bool)
+            or not isinstance(self.schema_version, int)
+            or self.schema_version != SPLIT_CONFIGURATION_SCHEMA_VERSION
+        ):
+            raise SplitValidationError("Unsupported split configuration schema_version.")
+        if self.algorithm_id != SPLIT_ALGORITHM_ID or self.algorithm_version != SPLIT_ALGORITHM_VERSION:
+            raise SplitValidationError("Unsupported split assignment algorithm or version.")
+        if self.grouping_policy_version != SPLIT_GROUPING_POLICY_VERSION:
+            raise SplitValidationError("Unsupported split grouping policy version.")
+        if self.text_normalization_version != SPLIT_TEXT_NORMALIZATION_VERSION:
+            raise SplitValidationError("Unsupported split text normalization version.")
+        if self.near_duplicate_algorithm != SPLIT_NEAR_DUPLICATE_ALGORITHM:
+            raise SplitValidationError("Unsupported near-duplicate algorithm.")
+        if self.randomization_policy_version != SPLIT_RANDOMIZATION_POLICY_VERSION:
+            raise SplitValidationError("Unsupported split randomization policy version.")
+        if self.audit_policy_version != SPLIT_AUDIT_POLICY_VERSION:
+            raise SplitValidationError("Unsupported split audit policy version.")
+        if self.source_url_normalization_version != SOURCE_IDENTITY_POLICY_VERSION:
+            raise SplitValidationError("Unsupported source URL normalization version.")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise SplitValidationError("seed must be an integer (bool is not accepted).")
+        fractions = (self.train_fraction, self.validation_fraction, self.test_fraction)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in fractions):
+            raise SplitValidationError("split fractions must be numeric values.")
+        if any(not isfinite(value) for value in fractions):
+            raise SplitValidationError("split fractions must be finite numeric values.")
+        if any(value <= 0 for value in fractions) or abs(sum(fractions) - 1.0) > 1e-9:
+            raise SplitValidationError("train, validation, and test fractions must be positive and sum to 1.")
+        threshold = _validate_similarity_threshold(self.near_duplicate_threshold)
+        object.__setattr__(self, "train_fraction", float(self.train_fraction))
+        object.__setattr__(self, "validation_fraction", float(self.validation_fraction))
+        object.__setattr__(self, "test_fraction", float(self.test_fraction))
+        object.__setattr__(self, "near_duplicate_threshold", threshold)
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a stable JSON-compatible configuration representation."""
+        return {
+            "schema_version": self.schema_version,
+            "algorithm_id": self.algorithm_id,
+            "algorithm_version": self.algorithm_version,
+            "seed": self.seed,
+            "requested_fractions": {
+                "train": self.train_fraction,
+                "validation": self.validation_fraction,
+                "test": self.test_fraction,
+            },
+            "near_duplicate_threshold": self.near_duplicate_threshold,
+            "grouping_policy_version": self.grouping_policy_version,
+            "text_normalization_version": self.text_normalization_version,
+            "near_duplicate_algorithm": self.near_duplicate_algorithm,
+            "randomization_policy_version": self.randomization_policy_version,
+            "audit_policy_version": self.audit_policy_version,
+            "source_url_normalization_version": self.source_url_normalization_version,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "SplitConfiguration":
+        """Parse a strict JSON configuration; unknown or missing keys fail closed."""
+        expected = {
+            "schema_version", "algorithm_id", "algorithm_version", "seed",
+            "requested_fractions", "near_duplicate_threshold", "grouping_policy_version",
+            "text_normalization_version", "near_duplicate_algorithm",
+            "randomization_policy_version", "audit_policy_version",
+            "source_url_normalization_version",
+        }
+        if not isinstance(value, dict) or set(value) != expected:
+            raise SplitValidationError("Split configuration has missing or unsupported fields.")
+        fractions = value["requested_fractions"]
+        if not isinstance(fractions, dict) or set(fractions) != {"train", "validation", "test"}:
+            raise SplitValidationError("requested_fractions must define train, validation, and test.")
+        return cls(
+            seed=value["seed"],
+            train_fraction=fractions["train"],
+            validation_fraction=fractions["validation"],
+            test_fraction=fractions["test"],
+            near_duplicate_threshold=value["near_duplicate_threshold"],
+            schema_version=value["schema_version"],
+            algorithm_id=value["algorithm_id"],
+            algorithm_version=value["algorithm_version"],
+            grouping_policy_version=value["grouping_policy_version"],
+            text_normalization_version=value["text_normalization_version"],
+            near_duplicate_algorithm=value["near_duplicate_algorithm"],
+            randomization_policy_version=value["randomization_policy_version"],
+            audit_policy_version=value["audit_policy_version"],
+            source_url_normalization_version=value["source_url_normalization_version"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAssignmentVerification:
+    """Deterministic recomputation results for actual split values."""
+
+    configuration: dict[str, object]
+    verified: bool
+    expected_assignments: tuple[tuple[str, str], ...]
+    actual_assignments: tuple[tuple[str, str], ...]
+    mismatches: tuple[dict[str, str], ...]
+    actual_counts: dict[str, int]
+    actual_fractions: dict[str, float]
+    connected_group_integrity: bool
+    connected_group_violations: tuple[tuple[str, ...], ...]
+    input_order_independent: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "configuration": self.configuration,
+            "verified": self.verified,
+            "expected_assignments": [
+                {"example_id": key, "split": split} for key, split in self.expected_assignments
+            ],
+            "actual_assignments": [
+                {"example_id": key, "split": split} for key, split in self.actual_assignments
+            ],
+            "mismatches": [dict(item) for item in self.mismatches],
+            "actual_counts": dict(self.actual_counts),
+            "actual_fractions": dict(self.actual_fractions),
+            "connected_group_integrity": self.connected_group_integrity,
+            "connected_group_violations": [list(group) for group in self.connected_group_violations],
+            "input_order_independent": self.input_order_independent,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,3 +789,69 @@ def assign_reproducible_splits(
     assigned = tuple(replace(item, split=assignments[index]) for index, item in enumerate(values))
     validate_split_leakage(assigned, similarity_threshold=similarity_threshold)
     return assigned
+
+
+def verify_split_assignment(
+    examples: Iterable[EvaluationExample],
+    configuration: SplitConfiguration,
+) -> SplitAssignmentVerification:
+    """Independently recompute and compare the declared AI-specific assignments.
+
+    Caller-provided split metadata is treated only as the value being checked.
+    Expected values always come from the supported algorithm and typed
+    configuration. Empty and undersized inputs fail under the assignment
+    algorithm's existing minimum-three-independent-groups requirement.
+    """
+    if not isinstance(configuration, SplitConfiguration):
+        raise SplitValidationError("configuration must be a validated SplitConfiguration.")
+    values = _validate_examples(examples)
+    if any(item.family != DatasetFamily.AI_SPECIFIC for item in values):
+        raise SplitValidationError("Verified automatic assignment supports AI-specific records only.")
+
+    def recompute(records: tuple[EvaluationExample, ...]) -> dict[str, str]:
+        assigned = assign_reproducible_splits(
+            records,
+            seed=configuration.seed,
+            train_fraction=configuration.train_fraction,
+            validation_fraction=configuration.validation_fraction,
+            test_fraction=configuration.test_fraction,
+            similarity_threshold=configuration.near_duplicate_threshold,
+        )
+        return {item.example_id: item.split.value for item in assigned}
+
+    expected_map = recompute(values)
+    reversed_map = recompute(tuple(reversed(values)))
+    actual_map = {item.example_id: item.split.value for item in values}
+    mismatches = tuple(
+        {
+            "example_id": example_id,
+            "expected_split": expected_map[example_id],
+            "actual_split": actual_map[example_id],
+        }
+        for example_id in sorted(expected_map)
+        if expected_map[example_id] != actual_map[example_id]
+    )
+    counts = {split.value: sum(item.split.value == split.value for item in values) for split in EvaluationSplit}
+    total = len(values)
+    fractions = {name: count / total for name, count in counts.items()}
+    components = _components(values, configuration.near_duplicate_threshold)
+    violations = tuple(
+        sorted(
+            stable_ids
+            for stable_ids, members in components
+            if len({values[index].split for index in members}) > 1
+        )
+    )
+    order_independent = expected_map == reversed_map
+    return SplitAssignmentVerification(
+        configuration=configuration.to_dict(),
+        verified=not mismatches and not violations and order_independent,
+        expected_assignments=tuple(sorted(expected_map.items())),
+        actual_assignments=tuple(sorted(actual_map.items())),
+        mismatches=mismatches,
+        actual_counts=counts,
+        actual_fractions=fractions,
+        connected_group_integrity=not violations,
+        connected_group_violations=violations,
+        input_order_independent=order_independent,
+    )

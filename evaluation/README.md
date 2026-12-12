@@ -360,18 +360,42 @@ from caller-supplied processed CSV, JSONL, or NDJSON evaluation files. The
 caller chooses the destination. The function refuses an existing destination,
 copies processed files under `data/`, validates them with
 `load_evaluation_dataset()`, and atomically publishes `snapshot_manifest.json`.
-It does not download data, assign or change splits, approve eligibility,
-perform inference, or calculate evaluation results. Snapshot creation is not a
-substitute for the AI-specific collection gate or production scoring checks.
+It does not download data, approve eligibility, perform inference, or calculate
+evaluation results. For AI-specific data, it now verifies the assignments
+provided by the caller; it does not assign or rewrite splits. Snapshot creation
+is not a substitute for the AI-specific collection gate or production scoring
+checks.
 
-The version 1 manifest records the validated `DatasetManifest` identity and
+New AI-specific snapshots use format version 2 and require a typed
+`SplitConfiguration`. The versioned configuration records schema version,
+algorithm ID/version, seed, requested train/validation/test fractions, near-
+duplicate threshold and algorithm, grouping, text normalization, randomization,
+and audit policy versions, plus the `source-url-v2` identity version. Creation independently recomputes assignments
+with the existing deterministic grouped algorithm and rejects mismatches. Its
+JSON-compatible verification record captures expected and actual membership,
+exact mismatched IDs, actual counts/fractions, connected-group integrity, and
+an input-order independence check. Requested ratios and realized counts are
+separate because indivisible connected groups can make exact ratios
+unattainable. The 0.97 near-duplicate threshold remains provisional and
+unvalidated.
+
+Format version 1 remains supported with its existing manifest interpretation,
+snapshot-ID calculation, loading, and verification behavior. New AVeriTeC
+snapshots retain official supplied partitions and the v1 metadata path; they
+are never passed through automatic AI-specific assignment. V2 is reserved for
+verified AI-specific assignments. V1's `split_assignment` remains descriptive
+metadata and its historical verifier does not independently reproduce the
+assignment; this behavior is preserved for compatibility. V2 derives its
+verification record from loaded records and supported configuration rather
+than trusting caller-supplied assignment metadata.
+
+Both manifest versions record validated `DatasetManifest` identity and
 canonical SHA-256, optional source-manifest and original-input hashes, each
 copied file's relative path/size/SHA-256, total and per-split counts, per-split
-membership digests, explicit split policy/algorithm/seed/parameters, optional
-quarantine counts and conversion version, and optional provenance and
-limitations. Unknown optional provenance is `null`; no provenance is inferred.
-The creation timestamp is actual UTC by default; an optional timestamp is
-available for controlled tests.
+membership digests, optional quarantine counts and conversion version, and
+optional provenance and limitations. Unknown optional provenance is `null`; no
+provenance is inferred. The creation timestamp is actual UTC by default; an
+optional timestamp is available for controlled tests.
 Original input and external source-manifest files are hashed in place and are
 not copied into the snapshot; their hashes are provenance records and cannot
 be rechecked by `verify_snapshot()` without the original files. Verification
@@ -396,10 +420,15 @@ is not a digital signature or protection against deliberate hash recalculation.
 hashes. `verify_snapshot()` re-hashes copied dataset files, reloads and
 schema-validates records, rejects duplicate IDs, verifies record totals and
 per-split membership digests, and applies the existing leakage validator to
-AI-specific snapshots. `verify_membership()` compares validated records with
-frozen membership independently of file hashing. Missing, replaced, malformed,
-or changed files fail verification. Snapshot directories are never updated in
-place; use a new destination for changed content.
+AI-specific snapshots. For v2 it also independently reruns the configured
+assignment algorithm and compares the complete verification result. A changed
+seed, ratio, policy version, record membership, or split assignment therefore
+fails verification. V1 snapshots retain their existing checks and are not
+retroactively reinterpreted using v2 rules. `verify_membership()` compares
+validated records with frozen membership independently of file hashing.
+Missing, replaced, malformed, or changed files fail verification. Snapshot
+directories are never updated in place; use a new destination for changed
+content.
 
 Snapshot tests use explicitly marked synthetic fixtures in pytest temporary
 directories. This implementation creates no real AVeriTeC or AI-specific

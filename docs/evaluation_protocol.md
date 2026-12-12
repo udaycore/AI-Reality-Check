@@ -115,22 +115,47 @@ Report class support and missing labels. For undefined metric cases, show “not
 
 Before final evaluation, freeze the exact processed dataset files into a new
 caller-selected snapshot directory with `evaluation.snapshots.create_snapshot`.
-Record the source `DatasetManifest`, original-input hashes when available,
-processed-file hashes, stable IDs and membership digests for every split,
-split policy/algorithm/seed/parameters, counts, exclusions, conversion version,
-provenance, limitations, and actual UTC creation timestamp. Missing optional
-provenance remains explicitly null; do not infer it. Do not overwrite a
-snapshot: content changes require a new destination and snapshot ID.
+For a new AI-specific snapshot, supply a validated
+`evaluation.splits.SplitConfiguration`; the snapshot creator recomputes the
+assignments from the complete loaded dataset and rejects any mismatch. The
+configuration schema records its version, algorithm ID/version, random seed,
+requested fractions, provisional near-duplicate threshold, near-duplicate
+algorithm, grouping/text-normalization/randomization/audit policy versions, and
+source URL normalization version (`source-url-v2`). The
+snapshot separately records actual split counts/fractions, expected and actual
+record-to-split mappings, mismatch IDs, connected-group integrity, and the
+input-order check. Since linked components are indivisible, realized fractions
+may differ from requested fractions.
+
+The split verifier supports AI-specific records only. It uses the existing
+deterministic grouped assignment algorithm and rejects unsupported algorithm
+or policy versions. It checks that recomputation is independent of input
+ordering and that connected source/document/evidence/claim groups remain in a
+single actual split. Caller-provided split values are compared against the
+recomputed output; descriptive metadata cannot assert that those values are
+correct. The 0.97 near-duplicate threshold remains provisional and has not
+been empirically validated.
+
+Format v2 is used for new verified AI-specific snapshots. Format v1 keeps its
+original manifest field interpretation, snapshot-ID calculation, and loading
+and verification behavior. Existing v1 `split_assignment` data is descriptive
+metadata only and is not independently recomputed. New AVeriTeC snapshots keep
+the v1 path and official train/dev membership; no test split is inferred and
+AVeriTeC is never sent through automatic AI-specific assignment. Missing
+optional provenance remains explicitly null; do not infer it. Do not overwrite
+a snapshot: content changes require a new destination and snapshot ID.
 
 Snapshot identity is SHA-256 over canonical JSON of all content and provenance
 fields except the snapshot ID, creation timestamp, and separate manifest
 integrity hash. The timestamp therefore documents when the freeze occurred
 without making unchanged content acquire a new identity. Verification must
 re-hash the frozen files, reload and validate the records, compare split
-membership digests, and run the existing AI-specific leakage check. The
-manifest integrity hash detects accidental edits but is not a signature.
-Snapshotting preserves assigned split membership; it does not assign or tune
-splits and does not approve dataset eligibility.
+membership digests, and run the existing AI-specific leakage check. For v2 it
+also reruns assignment from the recorded supported configuration and compares
+the complete verification result. V1 snapshots use their historical checks.
+The manifest integrity hash detects accidental edits but is not a signature.
+Snapshotting verifies supplied assignments; it does not approve dataset
+eligibility, select models, or tune thresholds.
 
 Snapshot infrastructure tests use only explicit synthetic fixtures in
 temporary directories. Do not treat these fixtures as human annotations,
