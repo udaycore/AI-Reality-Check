@@ -60,7 +60,7 @@ def test_loads_valid_bundle_and_hashes_original_bytes(tmp_path) -> None:
     assert len(bundle.sha256) == 64
 
 
-@pytest.mark.parametrize("bad_version", [True, 1.0, "1", 2, None])
+@pytest.mark.parametrize("bad_version", [True, 1.0, "1", 3, None])
 def test_rejects_non_integer_or_unsupported_version(tmp_path, bad_version) -> None:
     payload = _payload()
     payload["format_version"] = bad_version
@@ -73,7 +73,6 @@ def test_rejects_malformed_json_and_nonstandard_numbers(tmp_path) -> None:
     path.write_text('{"format_version": NaN}', encoding="utf-8")
     with pytest.raises(PredictionBundleError, match="Non-standard JSON"):
         load_prediction_bundle(path)
-
     path.write_text("{", encoding="utf-8")
     with pytest.raises(PredictionBundleError, match="Could not read prediction JSON"):
         load_prediction_bundle(path)
@@ -81,6 +80,46 @@ def test_rejects_malformed_json_and_nonstandard_numbers(tmp_path) -> None:
     path.write_text(json.dumps(_payload()).replace('"seed": 23', '"seed": 1e999'), encoding="utf-8")
     with pytest.raises(PredictionBundleError, match="non-finite number"):
         load_prediction_bundle(path)
+
+
+def test_loads_snapshot_bound_v2_with_explicit_schema_and_identity(tmp_path) -> None:
+    payload = _payload()
+    payload["format_version"] = 2
+    payload["prediction_schema_version"] = 1
+    payload["snapshot"] = {
+        "snapshot_id": "sha256-" + "a" * 64,
+        "manifest_sha256": "b" * 64,
+    }
+    path = _write(tmp_path, payload)
+
+    bundle = load_prediction_bundle(path)
+
+    assert bundle.format_version == 2
+    assert bundle.prediction_schema_version == 1
+    assert bundle.snapshot_id == "sha256-" + "a" * 64
+    assert bundle.snapshot_manifest_sha256 == "b" * 64
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda payload: payload.pop("snapshot"), "missing required fields"),
+        (lambda payload: payload["snapshot"].update(snapshot_id="bad"), "snapshot_id"),
+        (lambda payload: payload["snapshot"].update(manifest_sha256="bad"), "manifest_sha256"),
+        (lambda payload: payload.update(prediction_schema_version=2), "prediction_schema_version"),
+    ],
+)
+def test_rejects_invalid_snapshot_bound_v2_identity(tmp_path, mutate, message) -> None:
+    payload = _payload()
+    payload["format_version"] = 2
+    payload["prediction_schema_version"] = 1
+    payload["snapshot"] = {
+        "snapshot_id": "sha256-" + "a" * 64,
+        "manifest_sha256": "b" * 64,
+    }
+    mutate(payload)
+    with pytest.raises(PredictionBundleError, match=message):
+        load_prediction_bundle(_write(tmp_path, payload))
 
 
 @pytest.mark.parametrize(

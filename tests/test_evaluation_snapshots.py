@@ -21,6 +21,7 @@ from evaluation.snapshots import (
     compute_membership_digests,
     create_snapshot,
     load_snapshot_manifest,
+    load_verified_snapshot,
     sha256_file,
     verify_membership,
     verify_snapshot,
@@ -403,6 +404,23 @@ def test_snapshot_load_and_full_verification_preserve_synthetic_marker(tmp_path:
     assert verified["snapshot_id"] == created["snapshot_id"]
     assert verified["provenance"]["origin"] == "synthetic_test"
     assert verified["dataset"]["eligibility_status"] == "pending"
+
+
+def test_load_verified_snapshot_returns_hash_checked_dataset_records(tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "snapshot"
+    created = _create(snapshot_dir, _write_dataset(tmp_path / "records.jsonl"))
+
+    loaded = load_verified_snapshot(snapshot_dir)
+
+    assert loaded.snapshot_id == created["snapshot_id"]
+    assert loaded.manifest_sha256 == created["manifest_sha256"]
+    assert {example.example_id for example in loaded.dataset.examples} == {
+        "fixture-001", "fixture-002", "fixture-003"
+    }
+    assert all(
+        dict(example.sources[0].metadata).get("fixture_origin") == "synthetic_test"
+        for example in loaded.dataset.examples
+    )
 
 
 def test_v2_snapshot_records_configuration_and_independently_verified_counts(tmp_path: Path) -> None:

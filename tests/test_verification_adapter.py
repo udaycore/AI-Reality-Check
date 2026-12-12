@@ -249,6 +249,7 @@ def test_bundle_payload_preserves_only_explicit_provenance_and_loads(tmp_path) -
     assert bundle.family == DatasetFamily.AI_SPECIFIC
     assert bundle.split == EvaluationSplit.TEST
     assert bundle.origin_declaration == "synthetic_test"
+    assert bundle.format_version == 1
     assert bundle.model_id is None
     assert bundle.model_revision is None
     assert bundle.seed is None
@@ -256,6 +257,50 @@ def test_bundle_payload_preserves_only_explicit_provenance_and_loads(tmp_path) -
     assert bundle.configuration["verification_result_adapter"]["application_verdicts"] == {
         "example-1": Verdict.SUPPORTED.value
     }
+
+
+def test_adapter_can_emit_snapshot_bound_v2_without_changing_default_v1(tmp_path) -> None:
+    adapted = adapt_verification_result(
+        _result(Verdict.SUPPORTED, (_classified(),)),
+        example_id="example-1",
+        subclaim_ids_by_text={"Synthetic claim.": "subclaim-1"},
+    )
+    payload = create_prediction_bundle_payload(
+        [adapted],
+        manifest=_manifest(),
+        split=EvaluationSplit.TEST,
+        origin_declaration="synthetic_test",
+        producer_name="synthetic pipeline test",
+        snapshot_id="sha256-" + "a" * 64,
+        snapshot_manifest_sha256="b" * 64,
+    )
+    path = tmp_path / "snapshot-predictions.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    bundle = load_prediction_bundle(path)
+
+    assert payload["format_version"] == 2
+    assert bundle.format_version == 2
+    assert bundle.prediction_schema_version == 1
+    assert bundle.snapshot_id == "sha256-" + "a" * 64
+    assert bundle.snapshot_manifest_sha256 == "b" * 64
+
+
+def test_adapter_requires_snapshot_binding_fields_together() -> None:
+    adapted = adapt_verification_result(
+        _result(Verdict.SUPPORTED, (_classified(),)),
+        example_id="example-1",
+        subclaim_ids_by_text={"Synthetic claim.": "subclaim-1"},
+    )
+    with pytest.raises(VerificationAdapterError, match="supplied together"):
+        create_prediction_bundle_payload(
+            [adapted],
+            manifest=_manifest(),
+            split=EvaluationSplit.TEST,
+            origin_declaration="synthetic_test",
+            producer_name="synthetic pipeline test",
+            snapshot_id="sha256-" + "a" * 64,
+        )
 
 
 def test_bundle_builder_rejects_duplicate_example_ids() -> None:

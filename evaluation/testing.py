@@ -10,7 +10,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from evaluation.averitec import AVeriTeCEvaluationResult, _run_averitec_classification_impl
-from evaluation.runner import EvaluationRunResult, MetricConfig, _run_evaluation_impl
+from evaluation.runner import (
+    EvaluationRunResult,
+    MetricConfig,
+    _run_evaluation_impl,
+    _run_snapshot_evaluation_impl,
+)
 from evaluation.schema import DatasetManifest, EvaluationSplit
 
 
@@ -54,3 +59,27 @@ def run_synthetic_averitec_classification_for_tests(
         split=split,
         _allow_synthetic_test_fixture=True,
     )
+
+
+def run_synthetic_snapshot_evaluation_for_tests(
+    snapshot_directory: str | Path,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+    metric_config: MetricConfig = MetricConfig(),
+) -> EvaluationRunResult:
+    """Exercise snapshot evaluation with explicitly marked synthetic test inputs.
+
+    This helper is isolated from production entry points and does not confer
+    eligibility or approval on any dataset used outside a test.
+    """
+    result = _run_snapshot_evaluation_impl(
+        snapshot_directory,
+        predictions_path,
+        split=split,
+        metric_config=metric_config,
+        _allow_synthetic_test_fixture=True,
+    )
+    if not isinstance(result, EvaluationRunResult):
+        raise ValueError("Synthetic snapshot helper supports AI-specific test fixtures only.")
+    return result

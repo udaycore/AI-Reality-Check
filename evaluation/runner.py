@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import platform
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, fields, is_dataclass
@@ -19,7 +20,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Mapping
 
-from evaluation.data_loader import load_evaluation_dataset
+from evaluation.data_loader import LoadedEvaluationDataset, load_evaluation_dataset
 from evaluation.metrics import (
     ClassificationMetrics,
     EvidenceAttributionMetrics,
@@ -33,6 +34,7 @@ from evaluation.metrics import (
 from evaluation.predictions import (
     PredictionBundle,
     PredictionRecord,
+    SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION,
     load_prediction_bundle,
 )
 from evaluation.schema import (
@@ -46,6 +48,7 @@ from evaluation.schema import (
     require_disagreement_adjudication,
 )
 from evaluation.splits import SplitValidationError, validate_split_leakage
+from evaluation.snapshots import SnapshotError, VerifiedSnapshotDataset, load_verified_snapshot
 
 
 class EvaluationRunError(ValueError):
@@ -391,13 +394,17 @@ def _validate_ai_specific_scoring_readiness(
 
 
 def _run_evaluation_impl(
-    dataset_path: str | Path,
+    dataset_path: str | Path | None,
     manifest: DatasetManifest,
-    predictions_path: str | Path,
+    predictions_path: str | Path | None,
     *,
     split: EvaluationSplit | str,
     metric_config: MetricConfig = MetricConfig(),
     _allow_synthetic_test_fixture: bool = False,
+    _loaded_dataset: LoadedEvaluationDataset | None = None,
+    _dataset_digest: str | None = None,
+    _snapshot_provenance: Mapping[str, Any] | None = None,
+    _prediction_bundle: PredictionBundle | None = None,
 ) -> EvaluationRunResult:
     """Score a prediction bundle on one explicit split of a validated local dataset.
 
@@ -410,20 +417,52 @@ def _run_evaluation_impl(
     if not isinstance(metric_config, MetricConfig):
         raise EvaluationRunError("metric_config must be a MetricConfig instance.")
     selected_split = _requested_split(split)
-    dataset_file = Path(dataset_path)
-    prediction_file = Path(predictions_path)
-    if not dataset_file.is_file():
-        raise EvaluationRunError(f"Evaluation dataset file was not found: {dataset_file}")
-    if not prediction_file.is_file():
-        raise EvaluationRunError(f"Prediction file was not found: {prediction_file}")
-
-    dataset_digest = _sha256_file(dataset_file)
-    if manifest.sha256 is not None and dataset_digest.lower() != manifest.sha256.lower():
-        raise EvaluationRunError(
-            "Dataset SHA-256 does not match the supplied manifest: "
-            f"expected {manifest.sha256}, computed {dataset_digest}."
-        )
-    loaded = load_evaluation_dataset(dataset_file, manifest)
+    if _prediction_bundle is not None:
+        if not isinstance(_prediction_bundle, PredictionBundle):
+            raise EvaluationRunError("_prediction_bundle must be a validated PredictionBundle.")
+        if predictions_path is not None:
+            raise EvaluationRunError(
+                "Pass either a prediction file path or a validated bundle, not both."
+            )
+        if _snapshot_provenance is not None and _loaded_dataset is None:
+            raise EvaluationRunError(
+                "Snapshot-bound predictions require records from a verified snapshot."
+            )
+        bundle = _prediction_bundle
+    else:
+        if _snapshot_provenance is not None:
+            raise EvaluationRunError(
+                "Snapshot evaluation requires the already validated prediction bundle."
+            )
+        if predictions_path is None:
+            raise EvaluationRunError("A prediction file path is required for raw-file evaluation.")
+        bundle = None
+    if _loaded_dataset is None:
+        if dataset_path is None:
+            raise EvaluationRunError("A local dataset path is required for raw-file evaluation.")
+        dataset_file = Path(dataset_path)
+        if not dataset_file.is_file():
+            raise EvaluationRunError(f"Evaluation dataset file was not found: {dataset_file}")
+        dataset_digest = _sha256_file(dataset_file)
+        if manifest.sha256 is not None and dataset_digest.lower() != manifest.sha256.lower():
+            raise EvaluationRunError(
+                "Dataset SHA-256 does not match the supplied manifest: "
+                f"expected {manifest.sha256}, computed {dataset_digest}."
+            )
+        loaded = load_evaluation_dataset(dataset_file, manifest)
+        dataset_filename: str | None = dataset_file.name
+    else:
+        if dataset_path is not None:
+            raise EvaluationRunError(
+                "Snapshot evaluation cannot accept an external dataset path."
+            )
+        if _loaded_dataset.manifest != manifest:
+            raise EvaluationRunError("Verified snapshot records do not match its dataset identity.")
+        if not isinstance(_dataset_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", _dataset_digest):
+            raise EvaluationRunError("Verified snapshot dataset digest is invalid.")
+        loaded = _loaded_dataset
+        dataset_digest = _dataset_digest
+        dataset_filename = None
     synthetic_examples = [
         example.example_id
         for example in loaded.examples
@@ -449,7 +488,25 @@ def _run_evaluation_impl(
                 f"AI-specific dataset leakage validation failed: {exc}"
             ) from exc
 
-    bundle = load_prediction_bundle(prediction_file)
+    if bundle is None:
+        prediction_file = Path(predictions_path)
+        if not prediction_file.is_file():
+            raise EvaluationRunError(f"Prediction file was not found: {prediction_file}")
+        bundle = load_prediction_bundle(prediction_file)
+    if _snapshot_provenance is None and bundle.format_version == SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION:
+        raise EvaluationRunError(
+            "Snapshot-bound prediction v2 bundles must be evaluated with "
+            "run_snapshot_evaluation()."
+        )
+    if _snapshot_provenance is not None and bundle.format_version != SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION:
+        raise EvaluationRunError("Snapshot evaluation requires a snapshot-bound prediction v2 bundle.")
+    if _snapshot_provenance is not None:
+        if bundle.snapshot_id != _snapshot_provenance.get("snapshot_id"):
+            raise EvaluationRunError("Prediction snapshot_id does not match verified snapshot provenance.")
+        if bundle.snapshot_manifest_sha256 != _snapshot_provenance.get("manifest_sha256"):
+            raise EvaluationRunError(
+                "Prediction snapshot manifest SHA-256 does not match verified snapshot provenance."
+            )
     if bundle.origin_declaration == "synthetic_test":
         if not _allow_synthetic_test_fixture:
             raise EvaluationRunError(
@@ -618,6 +675,8 @@ def _run_evaluation_impl(
         "serialized_key_order_is_stable": True,
         "byte_for_byte_reproducibility_claimed": False,
     }
+    if _snapshot_provenance is not None:
+        run_metadata["snapshot"] = dict(_snapshot_provenance)
     dataset_metadata = {
         "dataset_id": manifest.dataset_id,
         "family": manifest.family.value,
@@ -639,7 +698,7 @@ def _run_evaluation_impl(
             if manifest.family == DatasetFamily.AI_SPECIFIC
             else None
         ),
-        "filename": dataset_file.name,
+        "filename": dataset_filename,
         "split_validation": (
             "ai_specific_cross_split_check_passed"
             if manifest.family == DatasetFamily.AI_SPECIFIC
@@ -649,8 +708,12 @@ def _run_evaluation_impl(
     prediction_metadata = {
         "filename": bundle.source_name,
         "sha256": bundle.sha256,
-        "format_version": 1,
+        "format_version": bundle.format_version,
+        "prediction_schema_version": bundle.prediction_schema_version,
     }
+    if _snapshot_provenance is not None:
+        prediction_metadata["snapshot_id"] = _snapshot_provenance["snapshot_id"]
+        prediction_metadata["snapshot_manifest_sha256"] = _snapshot_provenance["manifest_sha256"]
     counts = {
         "dataset_examples_total": len(loaded.examples),
         "selected_split_examples": len(selected_examples),
@@ -693,6 +756,146 @@ def run_evaluation(
     return _run_evaluation_impl(
         dataset_path,
         manifest,
+        predictions_path,
+        split=split,
+        metric_config=metric_config,
+    )
+
+
+def _verified_snapshot_digest(snapshot_manifest: Mapping[str, Any]) -> str:
+    """Hash the ordered processed-file identity list from an already verified snapshot."""
+    files = snapshot_manifest.get("processed_files")
+    if not isinstance(files, list):
+        raise EvaluationRunError("Verified snapshot does not contain a processed file list.")
+    identity = [
+        {"path": item["path"], "sha256": item["sha256"], "size_bytes": item["size_bytes"]}
+        for item in files
+    ]
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _run_snapshot_evaluation_impl(
+    snapshot_directory: str | Path,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+    metric_config: MetricConfig = MetricConfig(),
+    _allow_synthetic_test_fixture: bool = False,
+) -> EvaluationRunResult:
+    """Verify frozen bytes and bundle binding before any production scoring."""
+    selected_split = _requested_split(split)
+    if not isinstance(metric_config, MetricConfig):
+        raise EvaluationRunError("metric_config must be a MetricConfig instance.")
+    try:
+        verified = load_verified_snapshot(snapshot_directory)
+    except SnapshotError as exc:
+        raise EvaluationRunError(f"Snapshot verification failed: {exc}") from exc
+
+    manifest = verified.dataset.manifest
+    if manifest.family == DatasetFamily.AVERITEC:
+        raise EvaluationRunError(
+            "AVeriTeC snapshot evaluation is disabled because generic snapshots do not "
+            "establish official train/dev partition provenance. Use the existing "
+            "run_averitec_classification() route."
+        )
+
+    # Read predictions only after the snapshot has been independently verified.
+    bundle = load_prediction_bundle(predictions_path)
+    if bundle.format_version != SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION:
+        raise EvaluationRunError("Snapshot evaluation requires a snapshot-bound prediction v2 bundle.")
+    if bundle.origin_declaration == "synthetic_test":
+        if not _allow_synthetic_test_fixture:
+            raise EvaluationRunError(
+                "Synthetic-origin prediction bundles cannot be scored by production snapshot evaluation."
+            )
+    elif _allow_synthetic_test_fixture:
+        raise EvaluationRunError(
+            "The isolated test-only snapshot path accepts only synthetic_test bundles."
+        )
+
+    snapshot = verified.snapshot_manifest
+    binding_errors = []
+    if bundle.snapshot_id != verified.snapshot_id:
+        binding_errors.append("snapshot_id does not match the verified snapshot")
+    if bundle.snapshot_manifest_sha256 != verified.manifest_sha256:
+        binding_errors.append("snapshot_manifest_sha256 does not match the verified snapshot")
+    if (
+        manifest.family == DatasetFamily.AI_SPECIFIC
+        and snapshot.get("format_version") != 2
+    ):
+        raise EvaluationRunError(
+            "AI-specific snapshot evaluation requires snapshot format v2 with independently "
+            "verified split assignments."
+        )
+    if bundle.dataset_id != manifest.dataset_id:
+        binding_errors.append("dataset_id does not match the snapshot")
+    if bundle.dataset_version != manifest.version:
+        binding_errors.append("dataset version does not match the snapshot")
+    if bundle.family != manifest.family:
+        binding_errors.append("dataset family does not match the snapshot")
+    if bundle.split != selected_split:
+        binding_errors.append("prediction split does not match the requested split")
+    if binding_errors:
+        raise EvaluationRunError("Prediction bundle binding failed: " + "; ".join(binding_errors) + ".")
+
+    synthetic_records = [
+        example.example_id
+        for example in verified.dataset.examples
+        if _has_synthetic_origin(verified.dataset.metadata_for(example.example_id))
+        or any(_has_synthetic_origin(source.metadata) for source in example.sources)
+    ]
+    if manifest.family == DatasetFamily.AI_SPECIFIC:
+        if _allow_synthetic_test_fixture:
+            if len(synthetic_records) != len(verified.dataset.examples):
+                raise EvaluationRunError(
+                    "The isolated test-only snapshot path requires every record to carry "
+                    "an explicit synthetic_test marker."
+                )
+        elif synthetic_records:
+            raise EvaluationRunError(
+                "Production snapshot evaluation rejects synthetic dataset records or sources: "
+                + ", ".join(synthetic_records[:8]) + "."
+            )
+
+    dataset_digest = _verified_snapshot_digest(snapshot)
+
+    snapshot_provenance = {
+        "snapshot_id": verified.snapshot_id,
+        "manifest_sha256": verified.manifest_sha256,
+        "processed_files_sha256": dataset_digest,
+    }
+    # The regular AI-specific runner retains all eligibility, annotation,
+    # alignment and metric logic; it receives only in-memory verified records.
+    return _run_evaluation_impl(
+        None,
+        manifest,
+        None,
+        split=selected_split,
+        metric_config=metric_config,
+        _allow_synthetic_test_fixture=_allow_synthetic_test_fixture,
+        _loaded_dataset=verified.dataset,
+        _dataset_digest=dataset_digest,
+        _snapshot_provenance=snapshot_provenance,
+        _prediction_bundle=bundle,
+    )
+
+
+def run_snapshot_evaluation(
+    snapshot_directory: str | Path,
+    predictions_path: str | Path,
+    *,
+    split: EvaluationSplit | str,
+    metric_config: MetricConfig = MetricConfig(),
+) -> EvaluationRunResult:
+    """Evaluate a v2 prediction bundle against records loaded from a verified snapshot.
+
+    This production API has no dataset-path override and never performs inference.
+    AVeriTeC uses its separate raw conversion and classification-only runner.
+    """
+    return _run_snapshot_evaluation_impl(
+        snapshot_directory,
         predictions_path,
         split=split,
         metric_config=metric_config,

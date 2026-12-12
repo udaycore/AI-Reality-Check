@@ -9,15 +9,22 @@ import pytest
 
 from evaluation.data_loader import load_evaluation_dataset
 from evaluation.predictions import PredictionBundleError
-from evaluation.testing import run_synthetic_evaluation_for_tests
+from evaluation.testing import (
+    run_synthetic_evaluation_for_tests,
+    run_synthetic_snapshot_evaluation_for_tests,
+)
+import evaluation.runner as evaluation_runner
 from evaluation.runner import (
     EvaluationRunError,
     MetricConfig,
     _validate_ai_specific_scoring_readiness,
     run_evaluation,
+    run_snapshot_evaluation,
     write_evaluation_result,
 )
 from evaluation.schema import DatasetFamily, DatasetManifest
+from evaluation.splits import SplitConfiguration, assign_reproducible_splits
+from evaluation.snapshots import create_snapshot
 
 
 def _source(source_id: str) -> dict:
@@ -153,6 +160,124 @@ def _run(tmp_path, **kwargs):
         metric_config=MetricConfig(precision_k=2, recall_k=2, mrr_k=2),
     )
     return result, dataset_path, prediction_path, digest
+
+
+def _snapshot_records(
+    *, synthetic: bool = True, source_eligibility: str | None = None
+) -> list[dict]:
+    records = []
+    for index, token in enumerate(("amber", "birch", "cobalt"), start=1):
+        record = {
+            "example_id": f"snapshot-fixture-{index}",
+            "family": "ai_specific",
+            "split": "train",
+            "claim": f"Synthetic fixture claim {token} has a distinct topic and wording.",
+            "domain": "generative_ai",
+            "verdict": "Supported",
+            "sources": [{
+                "source_id": f"snapshot-source-{token}",
+                "source_name": "Fixture-only source",
+                "url": f"https://example.org/snapshot-{token}",
+                "license": "synthetic fixture only",
+                "document_id": f"snapshot-document-{token}",
+                "eligibility_status": source_eligibility or ("approved" if not synthetic else "pending"),
+                "metadata": {"fixture_origin": "synthetic_test"} if synthetic else {},
+            }],
+            "evidence": [{
+                "evidence_id": f"snapshot-evidence-{token}",
+                "text": f"Synthetic fixture passage for {token}, not a real source.",
+                "source_id": f"snapshot-source-{token}",
+                "relevant_to_claim": True,
+                "nli_label": "entailment",
+            }],
+            "subclaims": [],
+            "annotations": [],
+        }
+        records.append(record)
+    return records
+
+
+def _create_snapshot_prediction_inputs(
+    tmp_path,
+    *,
+    synthetic: bool = True,
+    dataset_eligibility: str = "pending",
+    source_eligibility: str | None = None,
+):
+    manifest = DatasetManifest(
+        dataset_id="snapshot-fixture-only",
+        family=DatasetFamily.AI_SPECIFIC,
+        version="fixture-v1",
+        license="Synthetic test fixture only",
+        citation="Synthetic fixture, not benchmark data",
+        source_url="https://example.org/synthetic-fixture",
+        eligibility_status=dataset_eligibility,
+    )
+    source = tmp_path / "snapshot-input.jsonl"
+    records = _snapshot_records(
+        synthetic=synthetic, source_eligibility=source_eligibility
+    )
+    source.write_text("".join(json.dumps(item, sort_keys=True) + "\n" for item in records), encoding="utf-8")
+    loaded = load_evaluation_dataset(source, manifest)
+    config = SplitConfiguration(
+        seed=23,
+        train_fraction=1 / 3,
+        validation_fraction=1 / 3,
+        test_fraction=1 / 3,
+    )
+    assignments = {
+        item.example_id: item.split.value
+        for item in assign_reproducible_splits(
+            loaded.examples,
+            seed=config.seed,
+            train_fraction=config.train_fraction,
+            validation_fraction=config.validation_fraction,
+            test_fraction=config.test_fraction,
+            similarity_threshold=config.near_duplicate_threshold,
+        )
+    }
+    for item in records:
+        item["split"] = assignments[item["example_id"]]
+    source.write_text("".join(json.dumps(item, sort_keys=True) + "\n" for item in records), encoding="utf-8")
+    snapshot_dir = tmp_path / "frozen-snapshot"
+    snapshot = create_snapshot(
+        snapshot_dir,
+        {"records.jsonl": source},
+        manifest,
+        split_configuration=config,
+    )
+    selected_split = records[0]["split"]
+    selected_records = [item for item in records if item["split"] == selected_split]
+    payload = {
+        "format_version": 2,
+        "prediction_schema_version": 1,
+        "snapshot": {
+            "snapshot_id": snapshot["snapshot_id"],
+            "manifest_sha256": snapshot["manifest_sha256"],
+        },
+        "dataset": {
+            "dataset_id": manifest.dataset_id,
+            "version": manifest.version,
+            "family": manifest.family.value,
+            "split": selected_split,
+        },
+        "origin_declaration": "synthetic_test" if synthetic else "benchmark_candidate",
+        "producer": {"name": "synthetic fixture producer", "configuration": {"fixture": True}},
+        "predictions": [
+            {
+                "example_id": item["example_id"],
+                "verdict": "Supported",
+                "retrieved_evidence_ids": [item["evidence"][0]["evidence_id"]],
+                "gold_pair_nli_predictions": [],
+                "retrieved_nli_predictions": [],
+                "subclaim_attributions": [],
+            }
+            for item in selected_records
+        ],
+    }
+    prediction_path = tmp_path / "snapshot-predictions.json"
+    prediction_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    return snapshot_dir, prediction_path, snapshot, manifest, payload, selected_split
 
 
 def test_scores_existing_metrics_and_counts_unannotated_retrieval_separately(tmp_path) -> None:
@@ -560,3 +685,269 @@ def test_bundle_synthetic_declaration_is_preserved_as_self_reported(tmp_path) ->
     result, *_ = _run(tmp_path)
     assert result.run["origin_declaration_is_self_reported"] is True
     assert result.run["evaluation_origin_declaration"] == "synthetic_test"
+
+
+def test_snapshot_bound_v2_runs_only_against_verified_snapshot_records(tmp_path) -> None:
+    snapshot_dir, predictions, snapshot, _manifest_obj, _payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+
+    result = run_synthetic_snapshot_evaluation_for_tests(
+        snapshot_dir, predictions, split=split
+    )
+
+    assert result.run["snapshot"]["snapshot_id"] == snapshot["snapshot_id"]
+    assert result.run["snapshot"]["manifest_sha256"] == snapshot["manifest_sha256"]
+    assert result.predictions["format_version"] == 2
+    assert result.dataset["sha256_computed"]
+    assert result.counts["selected_split_examples"] == 1
+
+
+def test_snapshot_runner_does_not_reopen_original_dataset_path(tmp_path) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, _payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+    original_input = tmp_path / "snapshot-input.jsonl"
+    original_input.write_text("unrelated replacement bytes", encoding="utf-8")
+
+    result = run_synthetic_snapshot_evaluation_for_tests(
+        snapshot_dir, predictions, split=split
+    )
+
+    assert result.counts["selected_split_examples"] == 1
+
+
+def test_prediction_replacement_after_binding_cannot_change_scored_bundle(
+    tmp_path, monkeypatch
+) -> None:
+    snapshot_dir, predictions, snapshot, _manifest_obj, original_payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+    original_loader = evaluation_runner.load_prediction_bundle
+    loaded_bundles = []
+
+    def track_load(path):
+        bundle = original_loader(path)
+        loaded_bundles.append(bundle)
+        return bundle
+
+    original_core = evaluation_runner._run_evaluation_impl
+    observed_scoring_bundles = []
+
+    def replace_file_then_score(*args, **kwargs):
+        scoring_bundle = kwargs["_prediction_bundle"]
+        observed_scoring_bundles.append(scoring_bundle)
+        replacement = json.loads(json.dumps(original_payload))
+        replacement["snapshot"]["snapshot_id"] = "sha256-" + "0" * 64
+        replacement["predictions"][0]["verdict"] = "Refuted"
+        predictions.write_text(json.dumps(replacement), encoding="utf-8")
+        return original_core(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation_runner, "load_prediction_bundle", track_load)
+    monkeypatch.setattr(evaluation_runner, "_run_evaluation_impl", replace_file_then_score)
+
+    result = run_synthetic_snapshot_evaluation_for_tests(
+        snapshot_dir, predictions, split=split
+    )
+
+    assert len(loaded_bundles) == 1
+    assert observed_scoring_bundles[0] is loaded_bundles[0]
+    assert predictions.read_text(encoding="utf-8") != json.dumps(original_payload)
+    assert result.predictions["sha256"] == loaded_bundles[0].sha256
+    assert result.run["snapshot"]["snapshot_id"] == snapshot["snapshot_id"]
+    assert result.final_verdict.accuracy.value == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("field", ["snapshot_id", "manifest_sha256"])
+def test_snapshot_runner_rejects_wrong_snapshot_binding(tmp_path, field) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path, synthetic=False)
+    )
+    if field == "snapshot_id":
+        payload["snapshot"][field] = "sha256-" + "0" * 64
+    else:
+        payload["snapshot"][field] = "0" * 64
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match=field):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda p: p["dataset"].update(dataset_id="other"), "dataset_id"),
+        (lambda p: p["dataset"].update(version="other"), "dataset version"),
+        (lambda p: p["dataset"].update(family="averitec"), "dataset family"),
+        (lambda p: p["dataset"].update(split="train"), "prediction split"),
+    ],
+)
+def test_snapshot_runner_rejects_dataset_and_split_mismatches(tmp_path, mutate, message) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path, synthetic=False)
+    )
+    mutate(payload)
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match=message):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+@pytest.mark.parametrize("case", ["missing", "duplicate", "unexpected"])
+def test_snapshot_runner_rejects_non_exact_prediction_id_coverage(tmp_path, case) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+    first = payload["predictions"][0]
+    if case == "missing":
+        payload["predictions"] = []
+        expected_message = "exactly match"
+    elif case == "duplicate":
+        payload["predictions"].append(first)
+        expected_message = "duplicate example_id"
+    else:
+        first["example_id"] = "not-in-snapshot"
+        expected_message = "exactly match"
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises((EvaluationRunError, PredictionBundleError), match=expected_message):
+        run_synthetic_snapshot_evaluation_for_tests(snapshot_dir, predictions, split=split)
+
+
+def test_snapshot_runner_rejects_synthetic_bundle_in_production(tmp_path) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, _payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+    with pytest.raises(EvaluationRunError, match="Synthetic-origin"):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+def test_snapshot_runner_rejects_pending_ai_dataset_before_scoring(tmp_path) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path, synthetic=False)
+    )
+    # The bundle's origin is not authorization. The fixture records have no
+    # synthetic markers, so this exercises the actual pending-eligibility gate.
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="eligibility_status='approved'"):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+def test_snapshot_runner_rejects_pending_source_before_scoring(tmp_path) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(
+            tmp_path,
+            synthetic=False,
+            dataset_eligibility="approved",
+            source_eligibility="pending",
+        )
+    )
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="approved eligibility for every source"):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+def test_snapshot_runner_rejects_modified_snapshot_content(tmp_path) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, _payload, split = (
+        _create_snapshot_prediction_inputs(tmp_path)
+    )
+    frozen_file = snapshot_dir / "data" / "records.jsonl"
+    frozen_file.write_text(frozen_file.read_text(encoding="utf-8") + " ", encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="Snapshot verification failed"):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+
+
+def test_raw_runner_rejects_v2_to_prevent_snapshot_binding_bypass(tmp_path) -> None:
+    records = _dataset_payload()
+    for record in records:
+        for source in record["sources"]:
+            source["metadata"] = {}
+    dataset, predictions, manifest, _ = _write_inputs(tmp_path, examples=records)
+    payload = _bundle_payload()
+    payload["format_version"] = 2
+    payload["prediction_schema_version"] = 1
+    payload["snapshot"] = {
+        "snapshot_id": "sha256-" + "a" * 64,
+        "manifest_sha256": "b" * 64,
+    }
+    payload["origin_declaration"] = "benchmark_candidate"
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(EvaluationRunError, match="run_snapshot_evaluation"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+
+
+def test_generic_snapshot_runner_rejects_averitec_partition_claims(tmp_path, monkeypatch) -> None:
+    manifest = DatasetManifest(
+        dataset_id="averitec-synthetic-snapshot-fixture",
+        family=DatasetFamily.AVERITEC,
+        version="fixture-v1",
+        license="CC BY-NC 4.0",
+        citation="Synthetic fixture only; no benchmark record.",
+        source_url="https://example.org/averitec-snapshot-fixture",
+    )
+    record = {
+        "example_id": "averitec-fixture-dev-1",
+        "family": "averitec",
+        "split": "validation",
+        "claim": "Synthetic AVeriTeC-shaped record for test coverage only.",
+        "domain": None,
+        "verdict": "Not Enough Evidence",
+        "original_label": "Not Enough Evidence",
+        "sources": [],
+        "evidence": [],
+        "origin": "synthetic_test",
+    }
+    dataset_file = tmp_path / "averitec-fixture.jsonl"
+    dataset_file.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    snapshot_dir = tmp_path / "averitec-snapshot"
+    snapshot = create_snapshot(
+        snapshot_dir,
+        {"records.jsonl": dataset_file},
+        manifest,
+        split_assignment={
+            "policy": "preserve synthetic test partition",
+            "algorithm": "test fixture only",
+            "seed": None,
+            "parameters": {"official_partition": "dev", "test_only": True},
+        },
+    )
+    prediction_file = tmp_path / "averitec-v2-predictions.json"
+    prediction_file.write_text(json.dumps({
+        "format_version": 2,
+        "prediction_schema_version": 1,
+        "snapshot": {
+            "snapshot_id": snapshot["snapshot_id"],
+            "manifest_sha256": snapshot["manifest_sha256"],
+        },
+        "dataset": {
+            "dataset_id": manifest.dataset_id,
+            "version": manifest.version,
+            "family": "averitec",
+            "split": "validation",
+        },
+        "origin_declaration": "synthetic_test",
+        "producer": {"name": "synthetic fixture producer"},
+        "predictions": [{
+            "example_id": record["example_id"],
+            "verdict": "Not Enough Evidence",
+            "retrieved_evidence_ids": [],
+            "gold_pair_nli_predictions": [],
+            "retrieved_nli_predictions": [],
+            "subclaim_attributions": [],
+        }],
+    }), encoding="utf-8")
+
+    metric_calls = []
+
+    def unexpected_metric_call(*_args, **_kwargs):
+        metric_calls.append(True)
+        raise AssertionError("generic AVeriTeC snapshot records must not be scored")
+
+    monkeypatch.setattr(evaluation_runner, "classification_metrics", unexpected_metric_call)
+    with pytest.raises(EvaluationRunError, match="official train/dev partition provenance"):
+        run_snapshot_evaluation(snapshot_dir, prediction_file, split="validation")
+    assert metric_calls == []

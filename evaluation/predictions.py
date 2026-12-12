@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -17,11 +18,17 @@ from evaluation.schema import DatasetFamily, EvaluationSplit, FinalVerdict, NliL
 
 
 PREDICTION_FORMAT_VERSION = 1
+SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION = 2
+PREDICTION_SCHEMA_VERSION = 1
 _ORIGIN_DECLARATIONS = {"synthetic_test", "benchmark_candidate"}
-_BUNDLE_FIELDS = {
+_V1_BUNDLE_FIELDS = {
     "format_version", "dataset", "origin_declaration", "producer", "predictions"
 }
+_V2_BUNDLE_FIELDS = _V1_BUNDLE_FIELDS | {"snapshot", "prediction_schema_version"}
 _DATASET_FIELDS = {"dataset_id", "version", "family", "split"}
+_SNAPSHOT_FIELDS = {"snapshot_id", "manifest_sha256"}
+_SNAPSHOT_ID_PATTERN = re.compile(r"^sha256-[a-f0-9]{64}$")
+_SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 _PRODUCER_FIELDS = {"name", "model_id", "model_revision", "seed", "configuration"}
 _PREDICTION_FIELDS = {
     "example_id",
@@ -70,6 +77,10 @@ class PredictionBundle:
     predictions: tuple[PredictionRecord, ...]
     source_name: str
     sha256: str
+    format_version: int = PREDICTION_FORMAT_VERSION
+    prediction_schema_version: int = PREDICTION_SCHEMA_VERSION
+    snapshot_id: str | None = None
+    snapshot_manifest_sha256: str | None = None
 
 
 def _reject_json_constant(value: str) -> None:
@@ -220,7 +231,7 @@ def _prediction_record(raw_record: object, index: int) -> PredictionRecord:
 
 
 def load_prediction_bundle(path: str | Path) -> PredictionBundle:
-    """Read and validate a version 1 local JSON prediction bundle."""
+    """Read and validate a legacy v1 or snapshot-bound v2 JSON bundle."""
     bundle_path = Path(path)
     if not bundle_path.is_file():
         raise PredictionBundleError(f"Prediction file was not found: {bundle_path}")
@@ -238,17 +249,57 @@ def load_prediction_bundle(path: str | Path) -> PredictionBundle:
 
     root = _object(payload, "prediction bundle")
     _validate_finite_numbers(root)
+    if "format_version" not in root:
+        raise PredictionBundleError("prediction bundle is missing required field 'format_version'.")
+    version = root["format_version"]
+    if type(version) is not int or version not in {
+        PREDICTION_FORMAT_VERSION,
+        SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION,
+    }:
+        raise PredictionBundleError(
+            "format_version must be 1 (legacy) or 2 (snapshot-bound); "
+            f"got {version!r}."
+        )
+    bundle_fields = (
+        _V1_BUNDLE_FIELDS
+        if version == PREDICTION_FORMAT_VERSION
+        else _V2_BUNDLE_FIELDS
+    )
     _exact_fields(
         root,
-        required=_BUNDLE_FIELDS,
-        allowed=_BUNDLE_FIELDS,
+        required=bundle_fields,
+        allowed=bundle_fields,
         field="prediction bundle",
     )
-    version = root["format_version"]
-    if type(version) is not int or version != PREDICTION_FORMAT_VERSION:
-        raise PredictionBundleError(
-            f"format_version must be {PREDICTION_FORMAT_VERSION}; got {version!r}."
+
+    snapshot_id: str | None = None
+    snapshot_manifest_sha256: str | None = None
+    prediction_schema_version = PREDICTION_SCHEMA_VERSION
+    if version == SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION:
+        snapshot = _object(root["snapshot"], "snapshot")
+        _exact_fields(
+            snapshot,
+            required=_SNAPSHOT_FIELDS,
+            allowed=_SNAPSHOT_FIELDS,
+            field="snapshot",
         )
+        snapshot_id = _text(snapshot["snapshot_id"], "snapshot.snapshot_id")
+        snapshot_manifest_sha256 = _text(
+            snapshot["manifest_sha256"], "snapshot.manifest_sha256"
+        )
+        if not _SNAPSHOT_ID_PATTERN.fullmatch(snapshot_id):
+            raise PredictionBundleError(
+                "snapshot.snapshot_id must use sha256- followed by 64 lowercase hex characters."
+            )
+        if not _SHA256_PATTERN.fullmatch(snapshot_manifest_sha256):
+            raise PredictionBundleError(
+                "snapshot.manifest_sha256 must contain 64 lowercase hex characters."
+            )
+        prediction_schema_version = root["prediction_schema_version"]
+        if type(prediction_schema_version) is not int or prediction_schema_version != PREDICTION_SCHEMA_VERSION:
+            raise PredictionBundleError(
+                f"prediction_schema_version must be {PREDICTION_SCHEMA_VERSION}."
+            )
 
     dataset = _object(root["dataset"], "dataset")
     _exact_fields(dataset, required=_DATASET_FIELDS, allowed=_DATASET_FIELDS, field="dataset")
@@ -307,4 +358,8 @@ def load_prediction_bundle(path: str | Path) -> PredictionBundle:
         predictions=predictions,
         source_name=bundle_path.name,
         sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        format_version=version,
+        prediction_schema_version=prediction_schema_version,
+        snapshot_id=snapshot_id,
+        snapshot_manifest_sha256=snapshot_manifest_sha256,
     )

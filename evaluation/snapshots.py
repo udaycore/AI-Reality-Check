@@ -13,11 +13,16 @@ import os
 import re
 import tempfile
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from evaluation.data_loader import EvaluationDataError, load_evaluation_dataset
+from evaluation.data_loader import (
+    EvaluationDataError,
+    LoadedEvaluationDataset,
+    load_evaluation_dataset,
+)
 from evaluation.schema import (
     DatasetFamily,
     DatasetManifest,
@@ -62,6 +67,22 @@ _V2_TOP_LEVEL_FIELDS = (_V1_TOP_LEVEL_FIELDS - {"split_assignment"}) | {
 
 class SnapshotError(ValueError):
     """Raised when a snapshot cannot be created or verified safely."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedSnapshotDataset:
+    """Validated records loaded from byte copies rechecked against a snapshot."""
+
+    snapshot_manifest: Mapping[str, Any]
+    dataset: LoadedEvaluationDataset
+
+    @property
+    def snapshot_id(self) -> str:
+        return str(self.snapshot_manifest["snapshot_id"])
+
+    @property
+    def manifest_sha256(self) -> str:
+        return str(self.snapshot_manifest["manifest_sha256"])
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -813,3 +834,67 @@ def verify_snapshot(snapshot_directory: str | Path) -> dict[str, Any]:
         if recomputed != snapshot["split_verification"]:
             raise SnapshotError("Frozen split verification results do not match independent recomputation.")
     return snapshot
+
+
+def load_verified_snapshot(snapshot_directory: str | Path) -> VerifiedSnapshotDataset:
+    """Verify a snapshot, then load hash-checked copies of its exact data files.
+
+    The runner consumes records from temporary copies whose hashes are checked
+    against the verified manifest. This avoids reopening snapshot paths as
+    evaluation inputs after verification and prevents substitution through an
+    unrelated caller-provided dataset path. Hash checks detect changed content,
+    but this local workflow does not defend fully against a hostile process
+    concurrently replacing snapshot paths or filesystem reparse points. Keep
+    snapshot directories quiescent and access-controlled during verification.
+    """
+    root = Path(snapshot_directory)
+    snapshot = verify_snapshot(root)
+    try:
+        resolved_root = root.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise SnapshotError(f"Could not resolve snapshot directory: {root}") from exc
+    dataset_manifest = _manifest_from_dict(snapshot["dataset"])
+    examples: list[EvaluationExample] = []
+    extra_metadata: list[tuple[str, tuple[tuple[str, Any], ...]]] = []
+    seen_ids: set[str] = set()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-reality-check-verified-snapshot-") as temp_name:
+            staging = Path(temp_name)
+            for index, item in enumerate(snapshot["processed_files"]):
+                relative = _validated_relative_path(item["path"], "processed file path")
+                source = _resolve_within_snapshot(resolved_root, relative, "Processed dataset path")
+                target = staging / f"part-{index:06d}{Path(relative.name).suffix.lower()}"
+                digest, size = _copy_and_hash(source, target)
+                if digest != item["sha256"] or size != item["size_bytes"]:
+                    raise SnapshotError(
+                        f"Frozen dataset file changed while loading verified snapshot: {relative}"
+                    )
+                loaded = load_evaluation_dataset(target, dataset_manifest)
+                for example in loaded.examples:
+                    if example.example_id in seen_ids:
+                        raise SnapshotError(
+                            f"Duplicate example_id {example.example_id!r} across snapshot files."
+                        )
+                    seen_ids.add(example.example_id)
+                    examples.append(example)
+                    metadata = loaded.metadata_for(example.example_id)
+                    if metadata:
+                        extra_metadata.append(
+                            (example.example_id, tuple(sorted(metadata.items())))
+                        )
+            combined = LoadedEvaluationDataset(
+                manifest=dataset_manifest,
+                examples=tuple(examples),
+                extra_metadata=tuple(extra_metadata),
+            )
+            if not combined.examples:
+                raise SnapshotError("A verified snapshot must contain evaluation records.")
+            if len(combined.examples) != snapshot["record_count"]:
+                raise SnapshotError("Verified snapshot record count changed while loading.")
+            verify_membership(combined.examples, snapshot["split_membership"])
+            return VerifiedSnapshotDataset(snapshot, combined)
+    except SnapshotError:
+        raise
+    except (EvaluationDataError, OSError) as exc:
+        raise SnapshotError(f"Could not load verified snapshot records: {exc}") from exc

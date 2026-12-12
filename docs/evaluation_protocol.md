@@ -139,8 +139,10 @@ been empirically validated.
 Format v2 is used for new verified AI-specific snapshots. Format v1 keeps its
 original manifest field interpretation, snapshot-ID calculation, and loading
 and verification behavior. Existing v1 `split_assignment` data is descriptive
-metadata only and is not independently recomputed. New AVeriTeC snapshots keep
-the v1 path and official train/dev membership; no test split is inferred and
+metadata only and is not independently recomputed. AVeriTeC snapshots may
+retain caller-supplied train/dev-like values on the v1 path, but these values
+do not independently establish official partition provenance and generic
+snapshot evaluation is disabled for AVeriTeC. No test split is inferred and
 AVeriTeC is never sent through automatic AI-specific assignment. Missing
 optional provenance remains explicitly null; do not infer it. Do not overwrite
 a snapshot: content changes require a new destination and snapshot ID.
@@ -157,6 +159,54 @@ The manifest integrity hash detects accidental edits but is not a signature.
 Snapshotting verifies supplied assignments; it does not approve dataset
 eligibility, select models, or tune thresholds.
 
+### Snapshot-bound predictions and evaluation
+
+Prediction bundle v2 binds each prediction file to a frozen snapshot with the
+exact `snapshot_id` and snapshot `manifest_sha256`, alongside dataset ID,
+version, family, split, prediction schema version, producer metadata, and exact
+prediction IDs. Both snapshot fields are mandatory. The origin declaration is
+self-reported and never grants test-only access or eligibility.
+
+Production uses `evaluation.runner.run_snapshot_evaluation(snapshot_directory,
+predictions_path, split=...)`. Verification order is fixed: independently
+verify the snapshot manifest, processed-file hashes, schemas, membership and
+split assignment; load only hash-checked copies of those processed files;
+parse the prediction bundle; compare both snapshot identifiers and all dataset
+and split identity fields; reject synthetic inputs; enforce existing
+AI-specific eligibility, annotation and adjudication requirements; require
+exact prediction ID coverage; then call the established metric functions.
+There is no raw dataset-path parameter, so callers cannot replace the frozen
+records after verification. The raw-file `run_evaluation()` continues to
+support v1 bundles and rejects v2 bundles, which must use the snapshot-aware
+entry point.
+
+`DatasetManifest.sha256` retains its source-dataset meaning. It is not
+reinterpreted as a processed snapshot hash. Processed-file hashes are verified
+from the snapshot manifest and summarized in run provenance; the prediction
+file hash and snapshot ID/manifest hash are also recorded. These hashes detect
+mismatch relative to the supplied snapshot but are not a digital signature or
+independent proof of who created it. Preserve a trusted snapshot manifest hash
+separately when chain-of-custody is required.
+
+AVeriTeC remains a separate classification-only workflow with its official
+train/dev mapping and no test partition. Generic AVeriTeC snapshots are
+rejected by `run_snapshot_evaluation()` because they do not establish official
+partition provenance. Use the existing v1 `run_averitec_classification()` raw
+conversion workflow; its mapping and metric behavior are unchanged. Synthetic
+integration fixtures use an isolated `evaluation.testing` helper and are not
+genuine benchmark or human-annotation results. Deterministic metrics and stable
+JSON key order do not make complete output files byte-identical because each
+run records its actual UTC timestamp.
+
+Snapshot file hashes are checked before and during copy into temporary
+storage, but the local implementation resolves and reopens filesystem paths
+without locking them to stable platform-specific handles. A hostile process
+with write access could race path resolution and opening. This concurrent
+filesystem modification scenario is outside the current security guarantee;
+hash checks detect content changes but are not a complete defense against
+such races. Keep snapshot directories quiescent and restrict write access
+during verification and evaluation.
+
 Snapshot infrastructure tests use only explicit synthetic fixtures in
 temporary directories. Do not treat these fixtures as human annotations,
 benchmark candidates, or results. No real dataset is frozen by the snapshot
@@ -168,7 +218,7 @@ operational checks continue to apply.
 
 Each run should record the git commit, Python/dependency versions, model IDs and revisions, dataset ID/version/license/citation/hash, split manifest, all random seeds, metric configuration, threshold values, timestamp, and hardware/runtime details. Seed Python, NumPy, PyTorch CPU/GPU, and split generation. Note that seeds do not guarantee bitwise determinism across all hardware and library versions.
 
-Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries when later phases implement the runner.
+Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries.
 
 ## Official AVeriTeC references
 

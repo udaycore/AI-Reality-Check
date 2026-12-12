@@ -380,12 +380,14 @@ unattainable. The 0.97 near-duplicate threshold remains provisional and
 unvalidated.
 
 Format version 1 remains supported with its existing manifest interpretation,
-snapshot-ID calculation, loading, and verification behavior. New AVeriTeC
-snapshots retain official supplied partitions and the v1 metadata path; they
-are never passed through automatic AI-specific assignment. V2 is reserved for
-verified AI-specific assignments. V1's `split_assignment` remains descriptive
-metadata and its historical verifier does not independently reproduce the
-assignment; this behavior is preserved for compatibility. V2 derives its
+snapshot-ID calculation, loading, and verification behavior. AVeriTeC snapshots
+may retain caller-supplied train/dev-like partition values on the v1 metadata
+path; these values are not independently verified as official partitions and
+must not be used by the generic snapshot evaluation runner. They are never
+passed through automatic AI-specific assignment. V2 is reserved for verified
+AI-specific assignments. V1's `split_assignment` remains descriptive metadata
+and its historical verifier does not independently reproduce the assignment;
+this behavior is preserved for compatibility. V2 derives its
 verification record from loaded records and supported configuration rather
 than trusting caller-supplied assignment metadata.
 
@@ -400,12 +402,11 @@ Original input and external source-manifest files are hashed in place and are
 not copied into the snapshot; their hashes are provenance records and cannot
 be rechecked by `verify_snapshot()` without the original files. Verification
 re-hashes every file contained in the snapshot.
-The current exploratory runner also expects a non-null
-`DatasetManifest.sha256` to match its single input dataset file. Binding that
-field to a frozen snapshot's processed-file hash when the recorded value
-describes original inputs remains an unresolved requirement for the later
-frozen-runner integration workstream; this snapshot infrastructure does not
-change runner behavior.
+`DatasetManifest.sha256` remains the declared source-dataset hash and is not
+reinterpreted as the hash of the converted processed file. The snapshot-aware
+runner independently verifies each processed file against the frozen snapshot
+manifest and records a deterministic digest of the ordered processed-file
+identities. It does not accept an external dataset path as a substitute.
 
 The stable `snapshot_id` is `sha256-` plus SHA-256 over canonical UTF-8 JSON
 (sorted keys, compact separators, no non-finite numbers) of every manifest
@@ -429,6 +430,56 @@ validated records with frozen membership independently of file hashing.
 Missing, replaced, malformed, or changed files fail verification. Snapshot
 directories are never updated in place; use a new destination for changed
 content.
+
+## Snapshot-bound prediction bundles and runner
+
+Prediction bundle format v2 adds `prediction_schema_version` and a `snapshot`
+object containing the exact `snapshot_id` and `manifest_sha256`. The remaining
+dataset identity, split, producer metadata, and prediction records retain the
+same strict structure used by v1. Both identifiers are required and validated;
+they are compared with the independently verified snapshot before scoring.
+Bundle `origin_declaration` is self-reported provenance, never authorization.
+Production rejects `synthetic_test` bundles.
+
+Use `evaluation.runner.run_snapshot_evaluation(snapshot_directory,
+predictions_path, split=...)` for production snapshot-bound evaluation. Its
+order is: verify manifest and snapshot files; copy and re-hash the processed
+files; parse the prediction bundle; compare snapshot ID/hash, dataset ID,
+version, family, and split; reject synthetic inputs; enforce dataset/source
+eligibility and annotation/adjudication completeness for AI-specific records;
+check exact prediction ID coverage; then call the existing metric functions.
+Records come only from the verified snapshot loader. There is no separate raw
+dataset-path argument on this API. A v2 bundle passed to raw-file
+`run_evaluation()` is rejected. Existing v1 bundles and the raw-file v1 runner
+remain supported.
+
+AI-specific snapshot runs report the snapshot ID, manifest hash, processed-file
+digest, and prediction file hash in JSON provenance. Generic AVeriTeC snapshot
+evaluation is disabled because snapshot metadata alone does not establish
+official train/dev provenance. Use the existing
+`run_averitec_classification()` raw conversion workflow, which preserves the
+official train/dev mapping and classification-only metrics; no test split is
+available. Snapshot verification does not grant dataset/source approval. The
+test-only synthetic helper lives in
+`evaluation.testing`; it is not imported by the application and does not
+authorize real data.
+
+Hashes and stable IDs detect accidental mismatch or corruption relative to the
+manifest being checked. They are not signatures: someone able to replace both
+the snapshot and the prediction bundle can create a different internally
+consistent pair. Pin or retain the trusted snapshot manifest hash separately
+for stronger chain-of-custody. Snapshot-bound runs also retain an actual UTC
+timestamp, so deterministic calculations and key ordering do not imply
+byte-for-byte identical result files.
+
+The snapshot verifier and loader check file hashes, including another hash
+while copying files into temporary storage. They resolve and reopen paths
+rather than locking each file to a stable platform-specific handle. A hostile
+process that can concurrently modify the snapshot directory may race path
+resolution and file opening; this is outside the current local-workflow
+security guarantee. Hash checks detect changed content but are not a complete
+defense against concurrent filesystem races. Keep snapshot directories
+quiescent and restrict write access during verification and evaluation.
 
 Snapshot tests use explicitly marked synthetic fixtures in pytest temporary
 directories. This implementation creates no real AVeriTeC or AI-specific

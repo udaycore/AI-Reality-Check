@@ -1,4 +1,4 @@
-"""Adapt application verification results to the version 1 evaluation format.
+"""Adapt application verification results to versioned evaluation bundles.
 
 This adapter preserves model outputs only. It does not create gold labels,
 source records, dataset metadata, or model provenance that is absent from the
@@ -9,11 +9,18 @@ metadata explicitly.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from evaluation.predictions import PREDICTION_FORMAT_VERSION, NliPrediction, PredictionRecord
+from evaluation.predictions import (
+    PREDICTION_FORMAT_VERSION,
+    PREDICTION_SCHEMA_VERSION,
+    SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION,
+    NliPrediction,
+    PredictionRecord,
+)
 from evaluation.schema import (
     DatasetManifest,
     EvaluationSplit,
@@ -223,8 +230,10 @@ def create_prediction_bundle_payload(
     model_revision: str | None = None,
     seed: int | None = None,
     configuration: Mapping[str, Any] | None = None,
+    snapshot_id: str | None = None,
+    snapshot_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Build a version 1 bundle payload using only caller-supplied provenance.
+    """Build a version 1 or snapshot-bound version 2 bundle payload.
 
     Dataset identity is taken from a validated manifest. Unknown model IDs,
     revisions, and seeds stay ``None``; the origin declaration is required and
@@ -250,6 +259,21 @@ def create_prediction_bundle_payload(
         model_revision = _required_identifier(model_revision, "model_revision")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise VerificationAdapterError("seed must be an integer or None.")
+    if (snapshot_id is None) != (snapshot_manifest_sha256 is None):
+        raise VerificationAdapterError(
+            "snapshot_id and snapshot_manifest_sha256 must be supplied together."
+        )
+    if snapshot_id is not None:
+        if not isinstance(snapshot_id, str) or not re.fullmatch(
+            r"sha256-[a-f0-9]{64}", snapshot_id
+        ):
+            raise VerificationAdapterError("snapshot_id must be a lowercase SHA-256 snapshot ID.")
+        if not isinstance(snapshot_manifest_sha256, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", snapshot_manifest_sha256
+        ):
+            raise VerificationAdapterError(
+                "snapshot_manifest_sha256 must be 64 lowercase hexadecimal characters."
+            )
     if configuration is None:
         producer_configuration: dict[str, Any] = {}
     elif isinstance(configuration, Mapping):
@@ -288,8 +312,13 @@ def create_prediction_bundle_payload(
             item.record.example_id: item.subclaim_attribution_status for item in records
         },
     }
+    format_version = (
+        SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION
+        if snapshot_id is not None
+        else PREDICTION_FORMAT_VERSION
+    )
     payload = {
-        "format_version": PREDICTION_FORMAT_VERSION,
+        "format_version": format_version,
         "dataset": {
             "dataset_id": manifest.dataset_id,
             "version": manifest.version,
@@ -325,6 +354,12 @@ def create_prediction_bundle_payload(
             for item in records
         ],
     }
+    if snapshot_id is not None:
+        payload["prediction_schema_version"] = PREDICTION_SCHEMA_VERSION
+        payload["snapshot"] = {
+            "snapshot_id": snapshot_id,
+            "manifest_sha256": snapshot_manifest_sha256,
+        }
     try:
         json.dumps(payload, allow_nan=False)
     except (TypeError, ValueError) as exc:
