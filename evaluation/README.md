@@ -516,3 +516,83 @@ their denominator and reason. The page offers the resulting JSON through a
 download control without writing a report to a user-selected path. Synthetic
 fixture results are marked as synthetic and must not be reported as benchmark
 results; benchmark provenance declarations remain self-reported.
+
+## Final-test authorization and run ledger
+
+The ordinary `run_evaluation()` and `run_snapshot_evaluation()` APIs reject
+the `test` split before any metric function runs. Prediction v1/v2 parsing and
+train/validation workflows remain supported. AVeriTeC continues to use its
+separate classification-only train/dev workflow.
+The scoring internals accept neither a caller-settable test-split Boolean nor
+an arbitrary pre-scoring callback. A non-synthetic final-test attempt must be
+installed by the dedicated final-test flow; the scoring boundary revalidates
+the attempt and consumes it through the fixed ledger before calling metrics.
+Direct internal calls without that active, unused attempt fail closed.
+
+The dedicated `evaluation.final_test.run_final_test_evaluation()` API is
+present but **hard-disabled** by `FINAL_TEST_EVALUATION_ENABLED = False`.
+There is no environment variable, upload field, or prediction metadata value
+that enables it. Do not enable the gate until operational storage/access checks
+and source-permission reviews have actually been completed and recorded.
+The authorization artifact is schema-versioned and binds the AI-specific v2
+snapshot ID and manifest hash, exact prediction bytes, dataset/split identity,
+metric configuration, producer/model identity, producer configuration hash,
+validation result run ID and exact-byte hash, selected model metadata, code fingerprint, runtime
+environment fingerprint, purpose, rationale, approver attestation, and expiry.
+It requires either a locally recomputed model artifact SHA-256 (file or
+deterministic directory-tree digest) or an immutable 40/64-character model
+revision. Mutable names such as `main` and `latest` are insufficient. A result
+records these provenance fields and the authorization ID. Validation files
+must match evaluation-result schema v1, include a valid runner run ID, complete
+metric groups, snapshot/prediction provenance, and full validation coverage.
+The authorization records `schema_validated_owner_attestation`, the attestor,
+and their explicit attestation text. This checks structure and binds exact
+bytes; it does not cryptographically prove that a local JSON file was produced
+by the runner or that the attestation is truthful.
+
+Preflight verifies the snapshot and prediction bundle, their identities and
+hashes, validation result and producer/configuration match, model artifact or
+immutable revision, metric configuration, runtime/code fingerprints, existing
+dataset/source eligibility, annotation completeness/adjudication, leakage,
+and exact prediction coverage. Invalid preflight does not consume
+authorization. Once the runner reaches the scoring boundary, it atomically
+consumes the authorization in SQLite before calling a metric function. A
+scoring failure or process interruption remains consumed; retry requires a new
+approval artifact. Caught scoring errors are recorded as `failed`; caught
+Python interrupts such as `KeyboardInterrupt` are recorded as `interrupted`.
+A hard process termination may leave only the durable `consumed` event, which
+still prevents reuse. The ledger stores immutable `consumed`, `completed`,
+`failed`, and `interrupted` events in a hash chain and uses SQLite
+`BEGIN IMMEDIATE` plus uniqueness constraints to prevent two concurrent uses
+of one authorization.
+The consumption event records the authorization digest, purpose, dataset and
+snapshot identity, prediction digest, model/configuration identity, validation
+reference, and metric configuration, including for attempts that do not finish.
+A separately retained head checkpoint detects a truncated tail while that
+checkpoint remains intact.
+
+Default eventual paths are under
+`C:\AI_Reality_Check_Private_Data`:
+`final_test_runs.sqlite3` and `final_test_runs.head.json`. The disabled API does
+not create or access these paths. The production API does not accept ledger-path
+overrides; only the isolated test helper accepts temporary ledger locations. Its
+override is context-local and never mutates the production path constants, so a
+synthetic test in another thread cannot redirect production ledger writes.
+SQLite triggers reject ordinary event updates/deletes, and verification checks event
+IDs, sequence, hash links, required schema protections, and the head checkpoint.
+This is tamper-evident, not tamper-proof. An owner or administrator able to
+rewrite the database and checkpoint can replace the whole history. The owner
+name and approval fields are local attestations, not digital signatures.
+If the database and checkpoint disagree (including after a crash during an
+append), verification and further consumption fail closed. There is no
+automatic repair or ledger reset: preserve both files and have the owner
+reconcile them against a separately retained trusted copy before any future
+authorized operation.
+Operational ACLs, backup/retention handling, and any separate protection of
+the head checkpoint remain unverified and keep the production gate closed.
+
+Snapshot files contain test records and labels in ordinary local files. This
+code gates scoring; it does not prevent a person with filesystem access from
+reading those files directly. No UI authorization flow is provided yet.
+Final-test execution has not been run on genuine AI-specific data and must not
+be inferred from synthetic test-helper results.

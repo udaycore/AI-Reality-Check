@@ -951,3 +951,85 @@ def test_generic_snapshot_runner_rejects_averitec_partition_claims(tmp_path, mon
     with pytest.raises(EvaluationRunError, match="official train/dev partition provenance"):
         run_snapshot_evaluation(snapshot_dir, prediction_file, split="validation")
     assert metric_calls == []
+
+
+def test_public_raw_runner_blocks_v1_test_scoring(tmp_path, monkeypatch) -> None:
+    dataset, predictions, manifest = _write_ai_candidate_inputs(tmp_path)
+    record = json.loads(dataset.read_text(encoding="utf-8"))
+    record["sources"][0]["metadata"].pop("fixture_origin", None)
+    dataset.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    bundle = json.loads(predictions.read_text(encoding="utf-8"))
+    bundle["origin_declaration"] = "benchmark_candidate"
+    predictions.write_text(json.dumps(bundle), encoding="utf-8")
+    metric_calls = []
+
+    def unexpected_metrics(*_args, **_kwargs):
+        metric_calls.append(True)
+        raise AssertionError("ordinary test evaluation must not calculate metrics")
+
+    monkeypatch.setattr(evaluation_runner, "retrieval_metrics", unexpected_metrics)
+    with pytest.raises(EvaluationRunError, match="test split is protected"):
+        run_evaluation(dataset, manifest, predictions, split="test")
+    assert metric_calls == []
+    with pytest.raises(EvaluationRunError, match="Test scoring requires a verified snapshot"):
+        evaluation_runner._run_evaluation_impl(
+            dataset, manifest, predictions, split="test"
+        )
+    with pytest.raises(TypeError, match="_allow_test_split"):
+        evaluation_runner._run_evaluation_impl(
+            dataset, manifest, predictions, split="test", _allow_test_split=True
+        )
+    with pytest.raises(TypeError, match="_before_scoring"):
+        evaluation_runner._run_evaluation_impl(
+            dataset, manifest, predictions, split="test",
+            _before_scoring=lambda _context: {"single_use": True},
+        )
+    assert metric_calls == []
+
+
+def test_public_snapshot_runner_blocks_test_scoring(tmp_path, monkeypatch) -> None:
+    snapshot_dir, predictions, _snapshot, _manifest_obj, payload, split = (
+        _create_snapshot_prediction_inputs(
+            tmp_path,
+            synthetic=False,
+            dataset_eligibility="approved",
+            source_eligibility="approved",
+        )
+    )
+    split = "test"
+    snapshot_records = [
+        json.loads(line)
+        for line in (snapshot_dir / "data" / "records.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    selected_records = [item for item in snapshot_records if item["split"] == split]
+    payload["dataset"]["split"] = split
+    payload["predictions"] = [
+        _prediction(item["example_id"], "Supported", [item["evidence"][0]["evidence_id"]])
+        for item in selected_records
+    ]
+    predictions.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(evaluation_runner, "_validate_ai_specific_scoring_readiness", lambda *_a, **_k: None)
+    metric_calls = []
+
+    def unexpected_metrics(*_args, **_kwargs):
+        metric_calls.append(True)
+        raise AssertionError("ordinary snapshot test evaluation must not calculate metrics")
+
+    monkeypatch.setattr(evaluation_runner, "retrieval_metrics", unexpected_metrics)
+    with pytest.raises(EvaluationRunError, match="test split is protected"):
+        run_snapshot_evaluation(snapshot_dir, predictions, split=split)
+    assert metric_calls == []
+    with pytest.raises(EvaluationRunError, match="test split is protected"):
+        evaluation_runner._run_snapshot_evaluation_impl(
+            snapshot_dir, predictions, split=split
+        )
+    with pytest.raises(TypeError, match="_allow_test_split"):
+        evaluation_runner._run_snapshot_evaluation_impl(
+            snapshot_dir, predictions, split=split, _allow_test_split=True
+        )
+    with pytest.raises(TypeError, match="_before_scoring"):
+        evaluation_runner._run_snapshot_evaluation_impl(
+            snapshot_dir, predictions, split=split,
+            _before_scoring=lambda _context: {"single_use": True},
+        )
+    assert metric_calls == []

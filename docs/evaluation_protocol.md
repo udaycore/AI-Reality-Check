@@ -220,6 +220,67 @@ Each run should record the git commit, Python/dependency versions, model IDs and
 
 Reports should include dataset-family-separated result tables, class distributions, missing-data counts, confusion matrices, retrieval metric summaries, insufficient-evidence/coverage analysis, and sub-claim attribution results. Visualizations should show sample counts and split; no report should be produced from test fixtures as if they were real-world evaluation data. Store machine-readable manifests and metrics alongside human-readable summaries.
 
+### Final-test access and provenance
+
+The ordinary raw-file and snapshot evaluation APIs reject `test` before metric
+calculation; prediction v1/v2 formats remain supported for train/validation.
+Scoring internals expose no caller-settable test-split Boolean or arbitrary
+pre-scoring callback. A non-synthetic test run requires the scoped attempt from
+the dedicated final-test flow, which is revalidated and consumed in the fixed
+ledger at the scoring boundary. Direct internal calls without that attempt fail
+closed.
+Final test uses a separate schema-versioned authorization bound to an
+AI-specific snapshot v2, exact prediction bytes, validation selection result,
+model/producer provenance, metric configuration, code/runtime fingerprints,
+purpose, rationale, approver attestation, and expiry. The validation reference
+must be a complete evaluation-result schema v1 document with a valid runner
+run ID, complete metric groups, exact prediction/snapshot provenance, full
+prediction coverage, and the same snapshot, model, producer configuration, and
+metric configuration. The authorization stores the exact validation-result
+byte digest and run ID. Because local result files have no signature, the
+authorization separately records an explicit owner attestation and labels the
+reference `schema_validated_owner_attestation`; this is not cryptographic proof
+that the runner produced the file or that the attestation is truthful. A model
+must have a locally rehashed artifact or an immutable
+provider revision. A mutable branch or alias is not sufficient.
+
+Preflight verifies all inputs and the existing governance, annotation,
+adjudication, leakage, and prediction alignment checks before touching the run
+ledger. The authorization is consumed atomically immediately before the first
+metric call. Preflight failures do not consume it; scoring failures and
+interruptions do, and require a new authorization. SQLite transactions and
+unique authorization IDs prevent concurrent duplicate consumption. Each run
+has append-only consumed and terminal events: caught scoring errors are
+`failed`, caught Python interrupts are `interrupted`, and a hard process
+termination may leave only the consumed event. A separately retained
+ledger-head checkpoint detects tail deletion as long as the checkpoint remains
+available.
+The consumption event includes the authorization digest, run purpose, snapshot
+and dataset identity, prediction digest, model/configuration identity,
+validation reference, and metric configuration.
+
+Production final-test evaluation remains disabled in code until operational
+storage/access controls and source-permission reviews are verified. The default
+future ledger and head checkpoint are under
+`C:\AI_Reality_Check_Private_Data`; the disabled API does not create or access
+them, and the production API does not accept ledger-path overrides. Synthetic
+test ledger overrides are context-local and do not modify production paths or
+affect another thread. Tests use only temporary directories. Authorization is
+a local owner attestation without
+a cryptographic signature. The ledger is tamper-evident,
+not tamper-proof: an owner or administrator able to rewrite both the database
+and checkpoint can replace the history. ACL, backup, retention, and checkpoint
+protection controls remain pending. A ledger/checkpoint mismatch fails closed;
+there is no automated reset or repair. Preserve both files and reconcile them
+against a separately retained trusted copy before further use. Snapshot files still contain test labels,
+so filesystem access can bypass the scoring gate by direct inspection. This
+workflow does not make labels secret or prevent a local owner from deliberately
+changing code or records.
+
+Final-test records remain separate from annotation-quality reports. No genuine
+AI-specific final evaluation is enabled or reported by this implementation.
+Synthetic test helpers are limited to explicitly marked synthetic fixtures.
+
 ## Official AVeriTeC references
 
 ## Annotation-quality reporting

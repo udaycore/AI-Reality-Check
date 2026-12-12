@@ -13,6 +13,9 @@ import platform
 import re
 import subprocess
 import sys
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -78,6 +81,56 @@ class PredictionAlignmentError(EvaluationRunError):
             f"matched {self.matched_count}/{self.expected_count}, "
             f"missing={list(missing_ids)}, unexpected={list(unexpected_ids)}."
         )
+
+
+_SYNTHETIC_TEST_CONTEXT: ContextVar[bool] = ContextVar(
+    "ai_reality_check_synthetic_test_context", default=False
+)
+_FINAL_TEST_ATTEMPT_CONTEXT: ContextVar[Any | None] = ContextVar(
+    "ai_reality_check_final_test_attempt", default=None
+)
+
+
+@contextmanager
+def _synthetic_test_context():
+    """Explicit context used only by evaluation.testing synthetic fixture helpers."""
+    token = _SYNTHETIC_TEST_CONTEXT.set(True)
+    try:
+        yield
+    finally:
+        _SYNTHETIC_TEST_CONTEXT.reset(token)
+
+
+def _in_synthetic_test_context() -> bool:
+    return _SYNTHETIC_TEST_CONTEXT.get()
+
+
+@contextmanager
+def _final_test_attempt_context(attempt: Any):
+    """Install an internal final-test attempt for the scoring call only."""
+    token = _FINAL_TEST_ATTEMPT_CONTEXT.set(attempt)
+    try:
+        yield
+    finally:
+        _FINAL_TEST_ATTEMPT_CONTEXT.reset(token)
+
+
+def _has_final_test_attempt() -> bool:
+    return _FINAL_TEST_ATTEMPT_CONTEXT.get() is not None
+
+
+def _current_final_test_attempt() -> Any | None:
+    return _FINAL_TEST_ATTEMPT_CONTEXT.get()
+
+
+def _consume_final_test_attempt(context: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Consume the active authorization through the fixed production ledger."""
+    attempt = _FINAL_TEST_ATTEMPT_CONTEXT.get()
+    if attempt is None:
+        raise EvaluationRunError("Test scoring requires an active single-use authorization attempt.")
+    from evaluation.final_test import _consume_final_test_attempt as consume
+
+    return consume(attempt, context)
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,8 +370,6 @@ def _has_synthetic_origin(value: Any) -> bool:
 def _validate_ai_specific_scoring_readiness(
     manifest: DatasetManifest,
     examples: tuple[EvaluationExample, ...],
-    *,
-    allow_synthetic_test_fixture: bool = False,
 ) -> None:
     """Fail closed unless an AI dataset and its labels are ready to score.
 
@@ -326,7 +377,8 @@ def _validate_ai_specific_scoring_readiness(
     ``evaluation.testing`` API. An uploaded origin declaration is never passed
     here as authorization.
     """
-    if not allow_synthetic_test_fixture:
+    synthetic_test_context = _in_synthetic_test_context()
+    if not synthetic_test_context:
         if manifest.eligibility_status != EligibilityStatus.APPROVED:
             status = manifest.eligibility_status.value if manifest.eligibility_status else "missing"
             raise EvaluationRunError(
@@ -354,7 +406,7 @@ def _validate_ai_specific_scoring_readiness(
                 incomplete.append(
                     f"{example.example_id}/{evidence.evidence_id}: relevance/NLI missing"
                 )
-        if allow_synthetic_test_fixture:
+        if synthetic_test_context:
             continue
         if len(example.annotations) != 2:
             incomplete.append(f"{example.example_id}: two independent annotations required")
@@ -400,7 +452,6 @@ def _run_evaluation_impl(
     *,
     split: EvaluationSplit | str,
     metric_config: MetricConfig = MetricConfig(),
-    _allow_synthetic_test_fixture: bool = False,
     _loaded_dataset: LoadedEvaluationDataset | None = None,
     _dataset_digest: str | None = None,
     _snapshot_provenance: Mapping[str, Any] | None = None,
@@ -417,6 +468,7 @@ def _run_evaluation_impl(
     if not isinstance(metric_config, MetricConfig):
         raise EvaluationRunError("metric_config must be a MetricConfig instance.")
     selected_split = _requested_split(split)
+    synthetic_test_context = _in_synthetic_test_context()
     if _prediction_bundle is not None:
         if not isinstance(_prediction_bundle, PredictionBundle):
             raise EvaluationRunError("_prediction_bundle must be a validated PredictionBundle.")
@@ -469,7 +521,7 @@ def _run_evaluation_impl(
         if _has_synthetic_origin(loaded.metadata_for(example.example_id))
         or any(_has_synthetic_origin(source.metadata) for source in example.sources)
     ]
-    if _allow_synthetic_test_fixture:
+    if synthetic_test_context:
         if len(synthetic_examples) != len(loaded.examples):
             raise EvaluationRunError(
                 "The isolated test-only path requires every dataset record to carry an "
@@ -508,12 +560,12 @@ def _run_evaluation_impl(
                 "Prediction snapshot manifest SHA-256 does not match verified snapshot provenance."
             )
     if bundle.origin_declaration == "synthetic_test":
-        if not _allow_synthetic_test_fixture:
+        if not synthetic_test_context:
             raise EvaluationRunError(
                 "Synthetic-origin prediction bundles are restricted to the isolated "
                 "test-only evaluation path and cannot be scored by production evaluation."
             )
-    elif _allow_synthetic_test_fixture:
+    elif synthetic_test_context:
         raise EvaluationRunError(
             "The test-only evaluation path accepts only bundles declared synthetic_test."
         )
@@ -545,7 +597,6 @@ def _run_evaluation_impl(
         _validate_ai_specific_scoring_readiness(
             manifest,
             loaded.examples,
-            allow_synthetic_test_fixture=_allow_synthetic_test_fixture,
         )
 
     selected_examples = tuple(
@@ -618,6 +669,31 @@ def _run_evaluation_impl(
             for subclaim_id, evidence_id in prediction.subclaim_attributions
         )
 
+    final_test_provenance: Mapping[str, Any] | None = None
+    if selected_split == EvaluationSplit.TEST and not synthetic_test_context:
+        if _snapshot_provenance is None:
+            raise EvaluationRunError(
+                "The test split is protected from ordinary evaluation. Test scoring requires "
+                "a verified snapshot and the authorized final-test workflow."
+            )
+        from evaluation.final_test import FINAL_TEST_EVALUATION_ENABLED
+
+        if not FINAL_TEST_EVALUATION_ENABLED or not _has_final_test_attempt():
+            raise EvaluationRunError(
+                "The test split is protected from ordinary evaluation. Use the enabled, "
+                "authorized run_final_test_evaluation() workflow."
+            )
+    if selected_split == EvaluationSplit.TEST and _has_final_test_attempt():
+        final_test_provenance = _consume_final_test_attempt({
+            "manifest": manifest,
+            "loaded_dataset": loaded,
+            "bundle": bundle,
+            "dataset_digest": dataset_digest,
+            "snapshot": _snapshot_provenance,
+            "split": selected_split,
+            "metric_configuration": metric_config,
+        })
+
     retrieval_result = retrieval_metrics(
         ranked_by_query,
         relevant_by_query,
@@ -652,6 +728,7 @@ def _run_evaluation_impl(
     git_commit, git_worktree_dirty = _git_provenance()
     timestamp = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
     run_metadata = {
+        "run_id": f"eval-{uuid.uuid4().hex}",
         "timestamp_utc": timestamp,
         "evaluation_origin_declaration": bundle.origin_declaration,
         "origin_declaration_is_self_reported": True,
@@ -677,6 +754,8 @@ def _run_evaluation_impl(
     }
     if _snapshot_provenance is not None:
         run_metadata["snapshot"] = dict(_snapshot_provenance)
+    if final_test_provenance is not None:
+        run_metadata["final_test_authorization"] = dict(final_test_provenance)
     dataset_metadata = {
         "dataset_id": manifest.dataset_id,
         "family": manifest.family.value,
@@ -782,10 +861,18 @@ def _run_snapshot_evaluation_impl(
     *,
     split: EvaluationSplit | str,
     metric_config: MetricConfig = MetricConfig(),
-    _allow_synthetic_test_fixture: bool = False,
 ) -> EvaluationRunResult:
     """Verify frozen bytes and bundle binding before any production scoring."""
     selected_split = _requested_split(split)
+    synthetic_test_context = _in_synthetic_test_context()
+    if selected_split == EvaluationSplit.TEST and not synthetic_test_context:
+        from evaluation.final_test import FINAL_TEST_EVALUATION_ENABLED
+
+        if not FINAL_TEST_EVALUATION_ENABLED or not _has_final_test_attempt():
+            raise EvaluationRunError(
+                "The test split is protected from ordinary evaluation. Use the enabled, "
+                "authorized run_final_test_evaluation() workflow."
+            )
     if not isinstance(metric_config, MetricConfig):
         raise EvaluationRunError("metric_config must be a MetricConfig instance.")
     try:
@@ -806,11 +893,11 @@ def _run_snapshot_evaluation_impl(
     if bundle.format_version != SNAPSHOT_BOUND_PREDICTION_FORMAT_VERSION:
         raise EvaluationRunError("Snapshot evaluation requires a snapshot-bound prediction v2 bundle.")
     if bundle.origin_declaration == "synthetic_test":
-        if not _allow_synthetic_test_fixture:
+        if not synthetic_test_context:
             raise EvaluationRunError(
                 "Synthetic-origin prediction bundles cannot be scored by production snapshot evaluation."
             )
-    elif _allow_synthetic_test_fixture:
+    elif synthetic_test_context:
         raise EvaluationRunError(
             "The isolated test-only snapshot path accepts only synthetic_test bundles."
         )
@@ -847,7 +934,7 @@ def _run_snapshot_evaluation_impl(
         or any(_has_synthetic_origin(source.metadata) for source in example.sources)
     ]
     if manifest.family == DatasetFamily.AI_SPECIFIC:
-        if _allow_synthetic_test_fixture:
+        if synthetic_test_context:
             if len(synthetic_records) != len(verified.dataset.examples):
                 raise EvaluationRunError(
                     "The isolated test-only snapshot path requires every record to carry "
@@ -874,7 +961,6 @@ def _run_snapshot_evaluation_impl(
         None,
         split=selected_split,
         metric_config=metric_config,
-        _allow_synthetic_test_fixture=_allow_synthetic_test_fixture,
         _loaded_dataset=verified.dataset,
         _dataset_digest=dataset_digest,
         _snapshot_provenance=snapshot_provenance,
