@@ -655,3 +655,74 @@ render_averitec_result(result)
     assert "not benchmark results" in rendered.lower()
     assert len(downloads) == 1
     assert downloads[0]["file_name"] == "ai-reality-check-averitec-classification-results.json"
+
+
+def _submit_averitec_evaluation_form(monkeypatch, *, version_override=None):
+    """Submit the actual AVeriTeC Streamlit form with isolated synthetic inputs."""
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    calls = []
+
+    def isolated_runner(train_path, dev_path, manifest, prediction_path, *, split):
+        calls.append((train_path, dev_path, manifest, prediction_path, split))
+        return run_synthetic_averitec_classification_for_tests(
+            train_path, dev_path, manifest, prediction_path, split=split
+        )
+
+    monkeypatch.setattr(evaluation_ui, "run_averitec_classification", isolated_runner)
+    app_path = Path(__file__).resolve().parents[1] / "app.py"
+    app = AppTest.from_file(str(app_path), default_timeout=10).run()
+    app.radio[0].set_value("Evaluation")
+    app.run()
+
+    train_upload, dev_upload = _averitec_uploads()
+    prediction_upload = FakeUpload(
+        "predictions.json", json.dumps(_averitec_bundle()).encode()
+    )
+    app.file_uploader[0].set_value(
+        (train_upload.name, train_upload.getvalue(), "application/json")
+    )
+    app.file_uploader[1].set_value(
+        (dev_upload.name, dev_upload.getvalue(), "application/json")
+    )
+    app.file_uploader[2].set_value(
+        (prediction_upload.name, prediction_upload.getvalue(), "application/json")
+    )
+    version = _averitec_version(train_upload, dev_upload)
+    app.text_input[0].set_value("synthetic-averitec-ui")
+    app.text_input[1].set_value(version_override or version)
+    app.text_input[2].set_value("CC BY-NC 4.0")
+    app.text_input[3].set_value("Synthetic UI test fixture; no external dataset.")
+    app.text_input[4].set_value("https://example.org/synthetic-averitec-ui")
+    app.text_input[5].set_value("")
+    app.button[0].click()
+    app.run()
+    return app, calls
+
+
+def test_averitec_streamlit_form_submission_reaches_handler_and_renders_success(monkeypatch):
+    app, calls = _submit_averitec_evaluation_form(monkeypatch)
+
+    assert not app.exception
+    assert len(calls) == 1
+    assert calls[0][2].dataset_id == "synthetic-averitec-ui"
+    assert "AVeriTeC classification-only results" in _rendered_text(app)
+    assert not app.error
+
+
+def test_averitec_streamlit_form_renders_expected_handler_error(monkeypatch):
+    app, calls = _submit_averitec_evaluation_form(
+        monkeypatch, version_override="synthetic-wrong-version"
+    )
+
+    assert not app.exception
+    assert len(calls) == 1
+    assert any(
+        "Dataset version does not match" in element.value for element in app.error
+    )
+    assert not any(
+        "AVeriTeC classification-only results" in element.value
+        for element in app.subheader
+    )

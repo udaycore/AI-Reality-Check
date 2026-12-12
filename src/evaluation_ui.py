@@ -520,7 +520,6 @@ def render_evaluation_page() -> None:
                     source_url=source_url,
                     sha256=sha256,
                     split=split,
-                    eligibility_status=eligibility_status,
                 )
             else:
                 result = evaluate_uploaded_files(
