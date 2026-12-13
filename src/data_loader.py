@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,14 @@ class Evidence:
     source: str
     url: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceCorpusSnapshot:
+    """Parsed evidence records and the digest of the exact captured file bytes."""
+
+    sha256: str
+    records: tuple[Evidence, ...]
 
 
 def _as_evidence(row: dict[str, Any], *, row_number: int) -> Evidence:
@@ -124,10 +133,24 @@ def evidence_file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def _iter_evidence_rows(evidence_path: Path):
+def _open_evidence_text(
+    evidence_path: Path,
+    *,
+    content: bytes | None,
+    encoding: str,
+    newline: str | None = None,
+):
+    if content is None:
+        return evidence_path.open("r", encoding=encoding, newline=newline)
+    return io.TextIOWrapper(io.BytesIO(content), encoding=encoding, newline=newline)
+
+
+def _iter_evidence_rows(evidence_path: Path, *, content: bytes | None = None):
     suffix = evidence_path.suffix.lower()
     if suffix == ".csv":
-        with evidence_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        with _open_evidence_text(
+            evidence_path, content=content, encoding="utf-8-sig", newline=""
+        ) as handle:
             try:
                 reader = csv.DictReader(handle, strict=True)
                 if reader.fieldnames is None:
@@ -157,7 +180,7 @@ def _iter_evidence_rows(evidence_path: Path):
         return
 
     if suffix in {".jsonl", ".ndjson"}:
-        with evidence_path.open("r", encoding="utf-8") as handle:
+        with _open_evidence_text(evidence_path, content=content, encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, start=1):
                 if not line.strip():
                     continue
@@ -178,14 +201,11 @@ def _iter_evidence_rows(evidence_path: Path):
     raise EvidenceDataError("Supported evidence formats are .csv, .jsonl, and .ndjson.")
 
 
-def load_evidence(path: str | Path) -> list[Evidence]:
-    """Stream and validate a bounded CSV or JSONL corpus into evidence records."""
-    evidence_path = Path(path)
-    _check_file_size(evidence_path)
+def _records_from_rows(evidence_path: Path, rows) -> list[Evidence]:
     records: list[Evidence] = []
     seen_ids: set[str] = set()
     try:
-        for row, row_number in _iter_evidence_rows(evidence_path):
+        for row, row_number in rows:
             if not isinstance(row, dict):
                 raise EvidenceDataError(
                     f"Evidence row {row_number} must be a CSV row or JSON object."
@@ -206,3 +226,51 @@ def load_evidence(path: str | Path) -> list[Evidence]:
     if not records:
         raise EvidenceDataError(f"Evidence file contains no records: {evidence_path}")
     return records
+
+
+def load_evidence(path: str | Path) -> list[Evidence]:
+    """Stream and validate a bounded CSV or JSONL corpus into evidence records."""
+    evidence_path = Path(path)
+    _check_file_size(evidence_path)
+    return _records_from_rows(evidence_path, _iter_evidence_rows(evidence_path))
+
+
+def load_evidence_bytes(content: bytes, *, filename: str) -> list[Evidence]:
+    """Parse and validate one bounded in-memory evidence corpus snapshot."""
+    if not isinstance(content, bytes):
+        raise EvidenceDataError("Evidence snapshot content must be bytes.")
+    if len(content) > MAX_EVIDENCE_FILE_BYTES:
+        raise EvidenceDataError(
+            f"Evidence file exceeds the 50 MiB limit ({len(content)} bytes): {filename}"
+        )
+    evidence_path = Path(filename)
+    return _records_from_rows(
+        evidence_path,
+        _iter_evidence_rows(evidence_path, content=content),
+    )
+
+
+def load_evidence_snapshot(path: str | Path) -> EvidenceCorpusSnapshot:
+    """Capture, hash, and parse the same size-bounded evidence file bytes."""
+    evidence_path = Path(path)
+    _check_file_size(evidence_path)
+    captured = bytearray()
+    try:
+        with evidence_path.open("rb") as handle:
+            while chunk := handle.read(_HASH_CHUNK_BYTES):
+                if len(captured) + len(chunk) > MAX_EVIDENCE_FILE_BYTES:
+                    raise EvidenceDataError(
+                        f"Evidence file exceeds the 50 MiB limit: {evidence_path}"
+                    )
+                captured.extend(chunk)
+    except EvidenceDataError:
+        raise
+    except OSError as exc:
+        raise EvidenceDataError(f"Could not read evidence file {evidence_path}: {exc}") from exc
+
+    content = bytes(captured)
+    records = load_evidence_bytes(content, filename=evidence_path.name)
+    return EvidenceCorpusSnapshot(
+        sha256=hashlib.sha256(content).hexdigest(),
+        records=tuple(records),
+    )

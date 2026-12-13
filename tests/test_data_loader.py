@@ -1,11 +1,12 @@
 """Tests for evidence loading and provenance validation."""
 
 import json
+import hashlib
 
 import pytest
 
 import src.data_loader as evidence_loader
-from src.data_loader import EvidenceDataError, load_evidence
+from src.data_loader import EvidenceDataError, load_evidence, load_evidence_snapshot
 
 
 def test_load_jsonl_preserves_source_url_and_metadata(tmp_path) -> None:
@@ -191,6 +192,43 @@ def test_load_evidence_accepts_file_exactly_at_size_limit(tmp_path, monkeypatch)
 
     assert evidence_file.stat().st_size == limit
     assert record.text == "Text"
+
+
+@pytest.mark.parametrize("mutation", ["replace", "modify"])
+def test_evidence_snapshot_preserves_captured_bytes_after_path_changes(tmp_path, mutation) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    original = b'{"text":"Captured passage","source":"Source"}\n'
+    evidence_file.write_bytes(original)
+
+    snapshot = load_evidence_snapshot(evidence_file)
+    if mutation == "replace":
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_text(
+            '{"text":"Replacement passage","source":"Source"}\n', encoding="utf-8"
+        )
+        replacement.replace(evidence_file)
+    else:
+        evidence_file.write_text(
+            '{"text":"In-place modification","source":"Source"}\n', encoding="utf-8"
+        )
+
+    assert snapshot.sha256 == hashlib.sha256(original).hexdigest()
+    assert [record.text for record in snapshot.records] == ["Captured passage"]
+
+
+def test_evidence_snapshot_size_boundary_is_enforced_before_parsing(tmp_path, monkeypatch) -> None:
+    row = json.dumps({"text": "Text", "source": "Source"}).encode("utf-8")
+    limit = len(row) + 4
+    monkeypatch.setattr(evidence_loader, "MAX_EVIDENCE_FILE_BYTES", limit)
+    evidence_file = tmp_path / "at-limit.jsonl"
+    evidence_file.write_bytes(row + b" " * (limit - len(row)))
+
+    [record] = load_evidence_snapshot(evidence_file).records
+    assert record.text == "Text"
+
+    evidence_file.write_bytes(row + b" " * (limit - len(row) + 1))
+    with pytest.raises(EvidenceDataError, match="50 MiB limit"):
+        load_evidence_snapshot(evidence_file)
 
 
 @pytest.mark.parametrize(

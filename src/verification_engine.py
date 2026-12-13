@@ -66,6 +66,29 @@ class ClaimVerificationEngine:
         nli_min_margin: float = 0.15,
     ) -> ClaimVerificationEngine:
         records = load_evidence(evidence_path)
+        return cls.from_records(
+            records,
+            embedding_model=embedding_model,
+            nli_model=nli_model,
+            top_k=top_k,
+            min_similarity=min_similarity,
+            nli_min_probability=nli_min_probability,
+            nli_min_margin=nli_min_margin,
+        )
+
+    @classmethod
+    def from_records(
+        cls,
+        records: Sequence[Evidence],
+        *,
+        embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+        nli_model: str = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli",
+        top_k: int = 5,
+        min_similarity: float = 0.35,
+        nli_min_probability: float = 0.60,
+        nli_min_margin: float = 0.15,
+    ) -> ClaimVerificationEngine:
+        """Build an engine from already validated records without reopening a file."""
         return cls(
             records,
             encoder=SentenceTransformerEncoder(embedding_model),

@@ -4,7 +4,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from src.config import VerificationSettings
-from src.data_loader import EvidenceDataError, evidence_file_sha256, load_evidence
+from src.data_loader import EvidenceDataError, load_evidence_snapshot
 from src.report_generator import is_safe_source_url
 from src.ui_logic import MAX_CLAIM_LENGTH
 
@@ -59,13 +59,14 @@ def test_unchanged_corpus_content_reuses_cached_engine(
     settings = _verification_settings(evidence_file)
     calls = []
 
-    def fake_from_file(_cls, path, **_kwargs):
-        calls.append(tuple(load_evidence(path)))
+    def fake_from_records(_cls, records, **_kwargs):
+        calls.append(tuple(records))
         return object()
 
-    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
-    engine_one = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
-    engine_two = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    monkeypatch.setattr(ClaimVerificationEngine, "from_records", classmethod(fake_from_records))
+    snapshot = load_evidence_snapshot(evidence_file)
+    engine_one = clear_cached_verification_engine(settings, snapshot)
+    engine_two = clear_cached_verification_engine(settings, load_evidence_snapshot(evidence_file))
 
     assert engine_two is engine_one
     assert len(calls) == 1
@@ -81,17 +82,16 @@ def test_same_path_corpus_replacement_invalidates_cached_engine(
     settings = _verification_settings(evidence_file)
     calls = []
 
-    def fake_from_file(_cls, path, **_kwargs):
-        records = load_evidence(path)
+    def fake_from_records(_cls, records, **_kwargs):
         calls.append(records[0].text)
         return object()
 
-    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
-    first_engine = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    monkeypatch.setattr(ClaimVerificationEngine, "from_records", classmethod(fake_from_records))
+    first_snapshot = load_evidence_snapshot(evidence_file)
+    first_engine = clear_cached_verification_engine(settings, first_snapshot)
     evidence_file.write_text('{"text":"Replacement passage","source":"Source"}\n', encoding="utf-8")
-    replacement_engine = clear_cached_verification_engine(
-        settings, evidence_file_sha256(evidence_file)
-    )
+    replacement_snapshot = load_evidence_snapshot(evidence_file)
+    replacement_engine = clear_cached_verification_engine(settings, replacement_snapshot)
 
     assert replacement_engine is not first_engine
     assert calls == ["First passage", "Replacement passage"]
@@ -107,20 +107,64 @@ def test_malformed_same_path_replacement_raises_instead_of_reusing_old_engine(
     settings = _verification_settings(evidence_file)
     calls = []
 
-    def fake_from_file(_cls, path, **_kwargs):
-        calls.append(path)
-        load_evidence(path)
+    def fake_from_records(_cls, records, **_kwargs):
+        calls.append(records)
         return object()
 
-    monkeypatch.setattr(ClaimVerificationEngine, "from_file", classmethod(fake_from_file))
-    first_engine = clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+    monkeypatch.setattr(ClaimVerificationEngine, "from_records", classmethod(fake_from_records))
+    first_engine = clear_cached_verification_engine(settings, load_evidence_snapshot(evidence_file))
     evidence_file.write_text('{malformed json}\n', encoding="utf-8")
 
     with pytest.raises(EvidenceDataError, match="line 1: invalid JSON"):
-        clear_cached_verification_engine(settings, evidence_file_sha256(evidence_file))
+        clear_cached_verification_engine(settings, load_evidence_snapshot(evidence_file))
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert first_engine is not None
+
+
+@pytest.mark.parametrize("mutation", ["replace", "modify"])
+def test_captured_snapshot_indexes_exact_bytes_after_original_path_changes(
+    tmp_path, monkeypatch, clear_cached_verification_engine, mutation
+) -> None:
+    import hashlib
+    import numpy as np
+
+    from src.verification_engine import ClaimVerificationEngine
+    import src.verification_engine as verification_engine_module
+
+    evidence_file = tmp_path / "evidence.jsonl"
+    original_bytes = b'{"text":"Captured passage","source":"Source"}\n'
+    evidence_file.write_bytes(original_bytes)
+    snapshot = load_evidence_snapshot(evidence_file)
+    settings = _verification_settings(evidence_file)
+
+    class FakeEncoder:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def encode(self, texts):
+            return np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (len(texts), 1))
+
+    class FakeClassifier:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(verification_engine_module, "SentenceTransformerEncoder", FakeEncoder)
+    monkeypatch.setattr(verification_engine_module, "HuggingFaceNLIClassifier", FakeClassifier)
+
+    if mutation == "replace":
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_text('{"text":"Different corpus","source":"Source"}\n', encoding="utf-8")
+        replacement.replace(evidence_file)
+    else:
+        evidence_file.write_text('{"text":"Modified in place","source":"Source"}\n', encoding="utf-8")
+
+    engine = clear_cached_verification_engine(settings, snapshot)
+
+    assert isinstance(engine, ClaimVerificationEngine)
+    assert [record.text for record in engine.evidence] == ["Captured passage"]
+    assert engine.retriever.is_ready
+    assert snapshot.sha256 == hashlib.sha256(original_bytes).hexdigest()
 
 
 def test_initial_dashboard_renders_with_transparent_placeholders() -> None:

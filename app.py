@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import streamlit as st
 
 from src.evaluation_ui import render_evaluation_page
+from src.data_loader import EvidenceCorpusSnapshot
 from src.ui_logic import MAX_CLAIM_LENGTH, submission_message, validate_claim
 
 if TYPE_CHECKING:
@@ -20,13 +21,19 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 
-@st.cache_resource(show_spinner=False, max_entries=1)
-def get_verification_engine(settings: VerificationSettings, corpus_sha256: str):
-    """Cache one local corpus index and adapters by settings and corpus content."""
+@st.cache_resource(
+    show_spinner=False,
+    max_entries=1,
+    hash_funcs={EvidenceCorpusSnapshot: lambda snapshot: snapshot.sha256},
+)
+def get_verification_engine(
+    settings: VerificationSettings, corpus_snapshot: EvidenceCorpusSnapshot
+):
+    """Cache one local corpus index by settings and the captured corpus digest."""
     from src.verification_engine import ClaimVerificationEngine
 
-    return ClaimVerificationEngine.from_file(
-        settings.evidence_file,
+    return ClaimVerificationEngine.from_records(
+        corpus_snapshot.records,
         embedding_model=settings.embedding_model,
         nli_model=settings.nli_model,
         top_k=settings.top_k,
@@ -81,7 +88,7 @@ def render_header() -> None:
 def render_claim_input() -> VerificationResult | None:
     """Render claim input and run the configured evidence pipeline when available."""
     from src.config import VerificationSettings
-    from src.data_loader import EvidenceDataError, evidence_file_sha256
+    from src.data_loader import EvidenceDataError, load_evidence_snapshot
     from src.embeddings import ModelLoadError
     from src.evidence_retrieval import EvidenceRetrievalError
     from src.nli_classifier import NLIError
@@ -116,8 +123,8 @@ def render_claim_input() -> VerificationResult | None:
                     return None
                 with st.spinner("Retrieving and assessing sourced evidence…"):
                     settings = replace(settings, evidence_file=str(evidence_path.resolve()))
-                    corpus_sha256 = evidence_file_sha256(evidence_path)
-                    engine = get_verification_engine(settings, corpus_sha256)
+                    corpus_snapshot = load_evidence_snapshot(evidence_path)
+                    engine = get_verification_engine(settings, corpus_snapshot)
                     return engine.verify(claim)
             except (EvidenceDataError, ModelLoadError, EvidenceRetrievalError, NLIError, ValueError) as exc:
                 LOGGER.exception("Claim verification failed; no verdict was produced.")
