@@ -46,7 +46,12 @@ def is_safe_source_url(url: str | None) -> bool:
         return False
     try:
         parsed = urlparse(url)
-        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname)
+        return (
+            parsed.scheme.lower() in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
     except ValueError:
         return False
 

@@ -275,6 +275,12 @@ render_results(VerificationResult(
     [
         ("https://publisher.example/article", True),
         ("http://publisher.example/article", True),
+        ("https://user@publisher.example/article", False),
+        ("https://:password@publisher.example/article", False),
+        ("https://user:password@publisher.example/article", False),
+        ("http://user@publisher.example/article", False),
+        ("http://:password@publisher.example/article", False),
+        ("http://user:password@publisher.example/article", False),
         ("javascript:alert(1)", False),
         ("data:text/html,<h1>unsafe</h1>", False),
         ("file:///etc/passwd", False),

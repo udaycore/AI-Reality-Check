@@ -62,6 +62,8 @@ def _as_evidence(row: dict[str, Any], *, row_number: int) -> Evidence:
             if (
                 parsed_url.scheme.lower() not in {"http", "https"}
                 or not hostname
+                or parsed_url.username is not None
+                or parsed_url.password is not None
                 or any(char.isspace() for char in hostname)
                 or any(ord(char) < 32 for char in normalized_url)
             ):

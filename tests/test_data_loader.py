@@ -232,3 +232,28 @@ def test_load_evidence_rejects_invalid_source_urls(tmp_path, url) -> None:
 
     with pytest.raises(EvidenceDataError, match="invalid URL"):
         load_evidence(evidence_file)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user@publisher.example/report",
+        "https://:password@publisher.example/report",
+        "https://user:password@publisher.example/report",
+        "http://user@publisher.example/report",
+        "http://:password@publisher.example/report",
+        "http://user:password@publisher.example/report",
+    ],
+)
+def test_load_evidence_rejects_urls_with_embedded_user_information(tmp_path, url) -> None:
+    evidence_file = tmp_path / "evidence.jsonl"
+    evidence_file.write_text(
+        json.dumps({"text": "Text", "source": "Source", "url": url}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(EvidenceDataError, match="invalid URL") as error:
+        load_evidence(evidence_file)
+
+    assert "password" not in str(error.value).lower()
+    assert "user@" not in str(error.value).lower()
