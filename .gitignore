@@ -42,3 +42,13 @@ models/cache/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+# Local synthetic test fixtures - keep out of public repository
+/test_evidence.csv
+/evaluation/test_evidence.csv
+
+# Local review archives - do not publish
+/AI_Reality_Check_Phase6_Review.zip.zip
+/README.zip
+/ai-reality-check-phase4-review.zip.zip
+/ai-reality-check-phase5-review.zip
+/ai-reality-check-phase5-review.zip.zip
